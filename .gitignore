@@ -1,0 +1,43 @@
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.coverage
+.env
+.env.*
+!.env.example
+secrets/
+credentials/
+oauth-client*.json
+token*.json
+*.json
+!package.json
+!tsconfig.json
+dist/
+node_modules/
+# Local databases and backups
+*.db
+*.sqlite
+*.sqlite3
+*.dump
+*.backup
+
+# Business data exports
+*.csv
+*.xlsx
+*.xls
+data/
+exports/
+backups/
+
+# Logs and temporary files
+*.log
+logs/
+tmp/
+temp/
+.cache/
+.uv-cache/
+
+# Operating system files
+.DS_Store
+Thumbs.db
