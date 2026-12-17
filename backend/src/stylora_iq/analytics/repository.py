@@ -1,13 +1,15 @@
 """Read-only SQLAlchemy queries over the applied branch snapshot."""
 
 from __future__ import annotations
+from collections import defaultdict
+from stylora_iq.normalize import _payment, _section
 
 from dataclasses import dataclass
 from datetime import date, datetime
 from decimal import Decimal
 from uuid import UUID
 
-from sqlalchemy import DateTime, and_, case, cast, distinct, func, literal, select
+from sqlalchemy import DateTime, and_, case, cast, distinct, func, literal, select, text
 from sqlalchemy import exists
 from sqlalchemy.engine import Connection
 
@@ -33,11 +35,13 @@ from stylora_iq.analytics.metrics import rounded_ratio
 from stylora_iq.analytics.schemas import (
     AnalyticsBucket,
     AnalyticsTotals,
+    BranchSummaryOption,
     DataQualityCategory,
     DataQualityCoverage,
     DataQualityRunSnapshot,
     RevenueBreakdown,
     RevenueDay,
+    SyncMonitoringStatus,
 )
 from stylora_iq.db.models import (
     Branch,
@@ -125,6 +129,131 @@ class AnalyticsRepository:
         if row is None:
             return None, None, None
         return row.latest_observed_sync_run_id, row.status, row.finished_at
+
+    def list_active_branches(self, connection: Connection) -> tuple[BranchSummaryOption, ...]:
+        rows = connection.execute(
+            select(
+                Branch.branch_id,
+                Branch.branch_code,
+                Branch.branch_name,
+                Branch.business_timezone,
+                Branch.currency_code,
+                Branch.latest_observed_sync_run_id,
+                Branch.latest_applied_sync_run_id,
+                SyncRun.status,
+                SyncRun.finished_at,
+            )
+            .select_from(Branch)
+            .outerjoin(
+                SyncRun,
+                and_(
+                    SyncRun.branch_id == Branch.branch_id,
+                    SyncRun.sync_run_id == Branch.latest_applied_sync_run_id,
+                ),
+            )
+            .where(Branch.is_active.is_(True))
+            .order_by(Branch.branch_id)
+        ).all()
+        return tuple(
+            BranchSummaryOption(
+                branch_id=row.branch_id,
+                branch_code=row.branch_code,
+                branch_name=row.branch_name,
+                business_timezone=row.business_timezone,
+                currency_code=row.currency_code,
+                latest_observed_sync_run_id=row.latest_observed_sync_run_id,
+                latest_applied_sync_run_id=row.latest_applied_sync_run_id,
+                applied_status=row.status,
+                applied_at=row.finished_at,
+            )
+            for row in rows
+        )
+
+    def sync_monitoring_status(
+        self,
+        connection: Connection,
+        branch_id: str,
+    ) -> SyncMonitoringStatus:
+        self.get_branch_snapshot(connection, branch_id)
+        row = connection.execute(
+            text("""
+                SELECT b.branch_id,
+                       b.latest_observed_sync_run_id,
+                       o.status AS observed_status,
+                       o.finished_at AS observed_at,
+                       b.latest_applied_sync_run_id,
+                       p.status AS applied_status,
+                       p.finished_at AS applied_at,
+                       a.sync_run_id AS last_attempt_id,
+                       a.status AS attempt_status,
+                       a.started_at AS attempt_started_at,
+                       a.finished_at AS attempt_finished_at,
+                       CASE
+                           WHEN a.sync_run_id IS NULL THEN NULL
+                           WHEN EXISTS (
+                               SELECT 1 FROM stylora.audit_logs initial_event
+                               WHERE initial_event.sync_run_id = a.sync_run_id
+                                 AND initial_event.action = 'initial_snapshot_persisted'
+                           ) THEN 'initial_ingestion'
+                           ELSE 'full_snapshot_sync'
+                       END AS operation_type,
+                       COALESCE(a.rows_observed, 0) AS rows_observed,
+                       COALESCE(a.rows_accepted, 0) AS rows_accepted,
+                       COALESCE(a.rows_inserted, 0) AS rows_inserted,
+                       COALESCE(a.rows_unchanged, 0) AS rows_unchanged,
+                       COALESCE(a.rows_corrected, 0) AS rows_corrected,
+                       COALESCE(a.rows_pending_review, 0) AS rows_pending_review,
+                       COALESCE(a.rows_rejected, 0) AS rows_rejected,
+                       COALESCE(a.rows_quarantined, 0) AS rows_quarantined,
+                       COALESCE(a.retry_count, 0) AS retry_count,
+                       a.error_code
+                FROM stylora.branches b
+                LEFT JOIN stylora.sync_runs o
+                  ON o.branch_id = b.branch_id AND o.sync_run_id = b.latest_observed_sync_run_id
+                LEFT JOIN stylora.sync_runs p
+                  ON p.branch_id = b.branch_id AND p.sync_run_id = b.latest_applied_sync_run_id
+                LEFT JOIN LATERAL (
+                    SELECT * FROM stylora.sync_runs
+                    WHERE branch_id = b.branch_id
+                    ORDER BY started_at DESC
+                    LIMIT 1
+                ) a ON true
+                WHERE b.branch_id = :branch_id
+            """),
+            {"branch_id": branch_id},
+        ).mappings().one()
+        pending = connection.execute(
+            select(func.count(SyncReviewCandidate.candidate_id)).where(
+                SyncReviewCandidate.branch_id == branch_id,
+                SyncReviewCandidate.status == "pending",
+            )
+        ).scalar_one()
+        return SyncMonitoringStatus(
+            branch_id=row["branch_id"],
+            latest_observed_sync_run_id=row["latest_observed_sync_run_id"],
+            observed_status=row["observed_status"],
+            observed_finished_at=row["observed_at"],
+            latest_applied_sync_run_id=row["latest_applied_sync_run_id"],
+            applied_status=row["applied_status"],
+            applied_finished_at=row["applied_at"],
+            last_attempt_id=row["last_attempt_id"],
+            operation_type=row["operation_type"],
+            attempt_status=row["attempt_status"],
+            attempt_started_at=row["attempt_started_at"],
+            attempt_finished_at=row["attempt_finished_at"],
+            rows_observed=int(row["rows_observed"]),
+            rows_accepted=int(row["rows_accepted"]),
+            rows_inserted=int(row["rows_inserted"]),
+            rows_unchanged=int(row["rows_unchanged"]),
+            rows_corrected=int(row["rows_corrected"]),
+            rows_pending_review=int(row["rows_pending_review"]),
+            rows_rejected=int(row["rows_rejected"]),
+            rows_quarantined=int(row["rows_quarantined"]),
+            retry_count=int(row["retry_count"]),
+            error_code=row["error_code"],
+            pending_candidates=int(pending),
+            scheduler_enabled=False,
+        )
 
     def aggregate(self, connection: Connection, filters: AnalyticsFilters) -> tuple[AnalyticsTotals, tuple[AnalyticsBucket, ...]]:
         totals = self.aggregate_totals(connection, filters)
@@ -275,6 +404,7 @@ class AnalyticsRepository:
             for row in rows
         )
 
+
     def aggregate_by_dimension(
         self,
         connection: Connection,
@@ -284,49 +414,106 @@ class AnalyticsRepository:
         join_condition,
         category_column,
         unmapped_label: str,
+        source_column=None,
+        normalizer=None,
     ) -> tuple[RevenueBreakdown, ...]:
-        category = func.coalesce(category_column, literal(unmapped_label)).label("category")
+
+        source_expr = (
+            source_column
+            if source_column is not None
+            else literal(None)
+        )
+
         rows = connection.execute(
             select(
-                category,
+                category_column,
+                source_expr,
                 func.count(Transaction.transaction_id),
-                func.coalesce(func.sum(Transaction.bill_amount_inr), literal(Decimal("0.00"))),
+                func.coalesce(
+                    func.sum(Transaction.bill_amount_inr),
+                    literal(Decimal("0.00")),
+                ),
             )
             .select_from(Transaction)
             .outerjoin(join_target, join_condition)
             .where(*_conditions(filters))
-            .group_by(category_column)
-            .order_by(category)
+            .group_by(category_column, source_expr)
         ).all()
-        return tuple(
-            RevenueBreakdown(
-                category=str(row.category),
-                bill_count=int(row[1]),
-                recorded_revenue=Decimal(row[2]),
-                average_bill_value=rounded_ratio(Decimal(row[2]), int(row[1])) if row[1] else None,
-            )
-            for row in rows
+
+        grouped = defaultdict(
+            lambda: [0, Decimal("0.00")]
         )
 
-    def section_breakdown(self, connection: Connection, filters: AnalyticsFilters) -> tuple[RevenueBreakdown, ...]:
+        for canonical, source, count, revenue in rows:
+
+            category = canonical
+
+            if not category and normalizer is not None:
+                category = normalizer(source or "")
+
+            category = category or unmapped_label
+
+            grouped[category][0] += int(count)
+            grouped[category][1] += Decimal(revenue)
+
+        return tuple(
+            RevenueBreakdown(
+                category=category,
+                bill_count=count,
+                recorded_revenue=revenue,
+                average_bill_value=(
+                    rounded_ratio(revenue, count)
+                    if count else None
+                ),
+            )
+            for category, (count, revenue)
+            in sorted(grouped.items())
+        )
+
+
+
+    def section_breakdown(
+        self,
+        connection: Connection,
+        filters: AnalyticsFilters,
+    ) -> tuple[RevenueBreakdown, ...]:
+
         return self.aggregate_by_dimension(
             connection,
             filters,
             join_target=SalonSection,
-            join_condition=Transaction.salon_section_id == SalonSection.section_id,
+            join_condition=(
+                Transaction.salon_section_id
+                == SalonSection.section_id
+            ),
             category_column=SalonSection.canonical_label,
             unmapped_label="Unmapped",
+            source_column=Transaction.salon_section_source,
+            normalizer=_section,
         )
 
-    def payment_breakdown(self, connection: Connection, filters: AnalyticsFilters) -> tuple[RevenueBreakdown, ...]:
+
+
+    def payment_breakdown(
+        self,
+        connection: Connection,
+        filters: AnalyticsFilters,
+    ) -> tuple[RevenueBreakdown, ...]:
+
         return self.aggregate_by_dimension(
             connection,
             filters,
             join_target=PaymentMode,
-            join_condition=Transaction.payment_mode_id == PaymentMode.payment_mode_id,
+            join_condition=(
+                Transaction.payment_mode_id
+                == PaymentMode.payment_mode_id
+            ),
             category_column=PaymentMode.canonical_label,
             unmapped_label="Unmapped",
+            source_column=Transaction.payment_mode_source,
+            normalizer=_payment,
         )
+
 
     def service_occurrence_rows(
         self,
@@ -398,50 +585,83 @@ class AnalyticsRepository:
                 transaction_id=row.transaction_id,
                 transaction_date=row.transaction_date,
                 bill_amount=Decimal(row.bill_amount_inr),
-                category=row.canonical_label,
+                category=(
+                    row.canonical_label
+                    or _payment(row.payment_mode_source or "")
+                ),
                 source=row.payment_mode_source,
             )
             for row in rows
         )
+
 
     def payment_period_aggregates(
         self,
         connection: Connection,
         filters: AnalyticsFilters,
     ) -> tuple[PaymentPeriodAggregate, ...]:
+
         period_expr = func.date_trunc(
             literal(filters.granularity.value),
-            cast(Transaction.transaction_date, DateTime(timezone=False)),
+            cast(
+                Transaction.transaction_date,
+                DateTime(timezone=False),
+            ),
         ).label("period_start")
-        category_expr = func.coalesce(
-            PaymentMode.canonical_label,
-            literal("Unmapped"),
-        ).label("category")
+
         rows = connection.execute(
             select(
                 period_expr,
-                category_expr,
+                PaymentMode.canonical_label,
+                Transaction.payment_mode_source,
                 func.count(Transaction.transaction_id),
-                func.coalesce(func.sum(Transaction.bill_amount_inr), literal(Decimal("0.00"))),
+                func.coalesce(
+                    func.sum(Transaction.bill_amount_inr),
+                    literal(Decimal("0.00")),
+                ),
             )
             .select_from(Transaction)
             .outerjoin(
                 PaymentMode,
-                Transaction.payment_mode_id == PaymentMode.payment_mode_id,
+                Transaction.payment_mode_id
+                == PaymentMode.payment_mode_id,
             )
             .where(*_conditions(filters))
-            .group_by(period_expr, category_expr)
-            .order_by(period_expr, category_expr)
+            .group_by(
+                period_expr,
+                PaymentMode.canonical_label,
+                Transaction.payment_mode_source,
+            )
         ).all()
+
+        grouped = defaultdict(
+            lambda: [0, Decimal("0.00")]
+        )
+
+        for period, canonical, source, count, revenue in rows:
+
+            category = (
+                canonical
+                or _payment(source or "")
+                or "Unmapped"
+            )
+
+            key = (period.date(), category)
+
+            grouped[key][0] += int(count)
+            grouped[key][1] += Decimal(revenue)
+
         return tuple(
             PaymentPeriodAggregate(
-                period_start=row.period_start.date(),
-                category=str(row.category),
-                bill_count=int(row[2]),
-                recorded_revenue=Decimal(row[3]),
+                period_start=period,
+                category=category,
+                bill_count=count,
+                recorded_revenue=revenue,
             )
-            for row in rows
+            for (period, category), (count, revenue)
+            in sorted(grouped.items())
         )
+
 
     def staff_activity_rows(
         self,
