@@ -587,6 +587,47 @@ class DataFreshness:
 
 
 @dataclass(frozen=True)
+class BranchSummaryOption:
+    branch_id: str
+    branch_code: str
+    branch_name: str
+    business_timezone: str
+    currency_code: str
+    latest_observed_sync_run_id: UUID | None
+    latest_applied_sync_run_id: UUID | None
+    applied_status: str | None
+    applied_at: datetime | None
+
+
+@dataclass(frozen=True)
+class SyncMonitoringStatus:
+    branch_id: str
+    latest_observed_sync_run_id: UUID | None
+    observed_status: str | None
+    observed_finished_at: datetime | None
+    latest_applied_sync_run_id: UUID | None
+    applied_status: str | None
+    applied_finished_at: datetime | None
+    last_attempt_id: UUID | None
+    operation_type: str | None
+    attempt_status: str | None
+    attempt_started_at: datetime | None
+    attempt_finished_at: datetime | None
+    rows_observed: int
+    rows_accepted: int
+    rows_inserted: int
+    rows_unchanged: int
+    rows_corrected: int
+    rows_pending_review: int
+    rows_rejected: int
+    rows_quarantined: int
+    retry_count: int
+    error_code: str | None
+    pending_candidates: int
+    scheduler_enabled: bool = False
+
+
+@dataclass(frozen=True)
 class AnalyticsResponse:
     branch_id: str
     currency_code: str

@@ -40,6 +40,7 @@ from stylora_iq.analytics.schemas import (
     BranchComparisonAnalytics,
     BranchContribution,
     BranchSummary,
+    BranchSummaryOption,
     ConsolidatedBranchAnalytics,
     CustomerAnalytics,
     DataQualityAnalytics,
@@ -47,10 +48,12 @@ from stylora_iq.analytics.schemas import (
     PaymentAnalytics,
     DataFreshness,
     RevenueAnalytics,
+    RevenueBreakdown,
     RevenueComparison,
     RFMAnalytics,
     ServiceAnalytics,
     StaffAnalytics,
+    SyncMonitoringStatus,
     SynchronizationQualityStatus,
     TrendAnalytics,
 )
@@ -75,41 +78,198 @@ def _percentage(numerator: Decimal, denominator: Decimal) -> Decimal:
 
 
 class AnalyticsService:
-    def __init__(self, config: AnalyticsConfig | None = None, repository: AnalyticsRepository | None = None, connection_provider=None):
+    def __init__(
+        self,
+        config: AnalyticsConfig | None = None,
+        repository: AnalyticsRepository | None = None,
+        connection_provider=None,
+        *,
+        database_name: str | None = None,
+    ):
         self.config = config or AnalyticsConfig.from_environment()
         self.repository = repository or AnalyticsRepository()
-        self.connection_provider = connection_provider or (lambda: read_only_connection(create_app_engine()))
+        self.connection_provider = connection_provider or (
+            lambda: read_only_connection(create_app_engine(database_name=database_name))
+        )
 
-    def get_report(self, filters: AnalyticsFilters) -> AnalyticsResponse:
+    @staticmethod
+    def _build_freshness(snapshot, now: datetime) -> DataFreshness:
+        status_ok = snapshot.run_status in {"succeeded", "no_change"} and snapshot.finished_at is not None
+        if not snapshot.run_id or not status_ok:
+            return DataFreshness(
+                False,
+                "applied_checkpoint_unavailable",
+                snapshot.run_id,
+                snapshot.run_status,
+                snapshot.finished_at,
+                None,
+            )
+        applied = snapshot.finished_at
+        if applied.tzinfo is None:
+            applied = applied.replace(tzinfo=timezone.utc)
+        age = max(0, int((now - applied.astimezone(timezone.utc)).total_seconds()))
+        return DataFreshness(True, None, snapshot.run_id, snapshot.run_status, applied, age)
+
+    def list_branches(self) -> tuple[BranchSummaryOption, ...]:
+        try:
+            with self.connection_provider() as connection:
+                return self.repository.list_active_branches(connection)
+        except SQLAlchemyError:
+            raise AnalyticsQueryFailed() from None
+
+    def get_freshness(self, branch_id: str) -> DataFreshness:
+        AnalyticsFilters(branch_id, DateRange(self.config.data_start_date, self.config.data_start_date))
+        try:
+            with self.connection_provider() as connection:
+                snapshot = self.repository.get_branch_snapshot(connection, branch_id)
+                return self._build_freshness(snapshot, datetime.now(timezone.utc))
+        except SQLAlchemyError:
+            raise AnalyticsQueryFailed() from None
+
+    def get_sync_monitoring_status(self, branch_id: str) -> SyncMonitoringStatus:
+        AnalyticsFilters(branch_id, DateRange(self.config.data_start_date, self.config.data_start_date))
+        try:
+            with self.connection_provider() as connection:
+                return self.repository.sync_monitoring_status(connection, branch_id)
+        except SQLAlchemyError:
+            raise AnalyticsQueryFailed() from None
+
+    def _run_report(
+        self,
+        filters: AnalyticsFilters,
+        *,
+        include_buckets: bool = True,
+        include_revenue: bool = False,
+        include_customers: bool = False,
+        include_services: bool = False,
+        include_payments: bool = False,
+        include_staff: bool = False,
+        include_rfm: bool = False,
+        include_trends: bool = False,
+    ) -> AnalyticsResponse:
         filters.validate(self.config)
         try:
             with self.connection_provider() as connection:
                 snapshot = self.repository.get_branch_snapshot(connection, filters.branch_id)
                 now = datetime.now(timezone.utc)
-                status_ok = snapshot.run_status in {"succeeded", "no_change"} and snapshot.finished_at is not None
-                if not snapshot.run_id or not status_ok:
-                    reason = "applied_checkpoint_unavailable"
-                    freshness = DataFreshness(False, reason, snapshot.run_id, snapshot.run_status, snapshot.finished_at, None)
-                    return AnalyticsResponse(filters.branch_id, snapshot.currency_code, snapshot.timezone, filters.granularity,
-                        filters.date_range.start_date, filters.date_range.end_date, now, freshness, None, ())
-                totals, buckets = self.repository.aggregate(connection, filters)
-                revenue = self._build_revenue_analytics(connection, filters, totals)
-                customers = self._build_customer_analytics(connection, filters, totals)
-                services = self._build_service_analytics(connection, filters, totals)
-                payments = self._build_payment_analytics(connection, filters)
-                staff = self._build_staff_analytics(connection, filters, totals)
-                rfm = self._build_rfm_analytics(connection, filters)
-                trends = self._build_trend_analytics(connection, filters, totals)
-                applied = snapshot.finished_at
-                if applied.tzinfo is None:
-                    applied = applied.replace(tzinfo=timezone.utc)
-                age = max(0, int((now - applied.astimezone(timezone.utc)).total_seconds()))
-                freshness = DataFreshness(True, None, snapshot.run_id, snapshot.run_status, applied, age)
-                return AnalyticsResponse(filters.branch_id, snapshot.currency_code, snapshot.timezone, filters.granularity,
-                    filters.date_range.start_date, filters.date_range.end_date, now, freshness, totals, buckets,
-                    revenue, customers, services, payments, staff, rfm, trends)
+                freshness = self._build_freshness(snapshot, now)
+                if not freshness.available:
+                    return AnalyticsResponse(
+                        filters.branch_id,
+                        snapshot.currency_code,
+                        snapshot.timezone,
+                        filters.granularity,
+                        filters.date_range.start_date,
+                        filters.date_range.end_date,
+                        now,
+                        freshness,
+                        None,
+                        (),
+                    )
+                if include_buckets:
+                    totals, buckets = self.repository.aggregate(connection, filters)
+                else:
+                    totals = self.repository.aggregate_totals(connection, filters)
+                    buckets = ()
+
+                previous_totals: AnalyticsTotals | None = None
+                if include_revenue or include_trends:
+                    previous_period = previous_comparable_period(filters.date_range)
+                    previous_filters = AnalyticsFilters(
+                        filters.branch_id,
+                        DateRange(previous_period.start_date, previous_period.end_date_exclusive - timedelta(days=1)),
+                        filters.granularity,
+                    )
+                    previous_totals = self.repository.aggregate_totals(connection, previous_filters)
+
+                revenue = (
+                    self._build_revenue_analytics(connection, filters, totals, previous_totals=previous_totals)
+                    if include_revenue
+                    else None
+                )
+                customers = self._build_customer_analytics(connection, filters, totals) if include_customers else None
+                services = self._build_service_analytics(connection, filters, totals) if include_services else None
+                payments = (
+                    self._build_payment_analytics(
+                        connection,
+                        filters,
+                        payment_breakdown=revenue.payment_breakdown if revenue is not None else None,
+                    )
+                    if include_payments
+                    else None
+                )
+                staff = self._build_staff_analytics(connection, filters, totals) if include_staff else None
+                rfm = self._build_rfm_analytics(connection, filters) if include_rfm else None
+                trends = (
+                    self._build_trend_analytics(connection, filters, totals, previous_totals=previous_totals)
+                    if include_trends
+                    else None
+                )
+                return AnalyticsResponse(
+                    filters.branch_id,
+                    snapshot.currency_code,
+                    snapshot.timezone,
+                    filters.granularity,
+                    filters.date_range.start_date,
+                    filters.date_range.end_date,
+                    now,
+                    freshness,
+                    totals,
+                    buckets,
+                    revenue,
+                    customers,
+                    services,
+                    payments,
+                    staff,
+                    rfm,
+                    trends,
+                )
         except SQLAlchemyError:
             raise AnalyticsQueryFailed() from None
+
+    def get_report(self, filters: AnalyticsFilters) -> AnalyticsResponse:
+        return self._run_report(
+            filters,
+            include_buckets=True,
+            include_revenue=True,
+            include_customers=True,
+            include_services=True,
+            include_payments=True,
+            include_staff=True,
+            include_rfm=True,
+            include_trends=True,
+        )
+
+    def get_overview_report(self, filters: AnalyticsFilters) -> AnalyticsResponse:
+        return self._run_report(
+            filters,
+            include_buckets=True,
+            include_revenue=True,
+            include_customers=True,
+            include_services=True,
+            include_trends=True,
+        )
+
+    def get_revenue_report(self, filters: AnalyticsFilters) -> AnalyticsResponse:
+        return self._run_report(filters, include_buckets=True, include_revenue=True)
+
+    def get_customer_report(self, filters: AnalyticsFilters) -> AnalyticsResponse:
+        return self._run_report(filters, include_buckets=False, include_customers=True)
+
+    def get_rfm_report(self, filters: AnalyticsFilters) -> AnalyticsResponse:
+        return self._run_report(filters, include_buckets=False, include_rfm=True)
+
+    def get_service_report(self, filters: AnalyticsFilters) -> AnalyticsResponse:
+        return self._run_report(filters, include_buckets=False, include_services=True)
+
+    def get_payment_report(self, filters: AnalyticsFilters) -> AnalyticsResponse:
+        return self._run_report(filters, include_buckets=False, include_payments=True)
+
+    def get_staff_report(self, filters: AnalyticsFilters) -> AnalyticsResponse:
+        return self._run_report(filters, include_buckets=False, include_staff=True)
+
+    def get_trend_report(self, filters: AnalyticsFilters) -> AnalyticsResponse:
+        return self._run_report(filters, include_buckets=False, include_trends=True)
 
     def get_data_quality(
         self,
@@ -428,6 +588,8 @@ class AnalyticsService:
         connection: Connection,
         filters: AnalyticsFilters,
         totals: AnalyticsTotals,
+        *,
+        previous_totals: AnalyticsTotals | None = None,
     ) -> RevenueAnalytics:
         mtd_period = month_to_date_period(filters.date_range.end_date)
         ytd_period = year_to_date_period(filters.date_range.end_date)
@@ -449,12 +611,13 @@ class AnalyticsService:
         )
 
         previous_period = previous_comparable_period(filters.date_range)
-        previous_filters = AnalyticsFilters(
-            filters.branch_id,
-            DateRange(previous_period.start_date, previous_period.end_date_exclusive - timedelta(days=1)),
-            filters.granularity,
-        )
-        previous_totals = self.repository.aggregate_totals(connection, previous_filters)
+        if previous_totals is None:
+            previous_filters = AnalyticsFilters(
+                filters.branch_id,
+                DateRange(previous_period.start_date, previous_period.end_date_exclusive - timedelta(days=1)),
+                filters.granularity,
+            )
+            previous_totals = self.repository.aggregate_totals(connection, previous_filters)
         absolute_growth, percentage_growth = revenue_growth(
             totals.recorded_revenue,
             previous_totals.recorded_revenue,
@@ -520,12 +683,14 @@ class AnalyticsService:
         self,
         connection: Connection,
         filters: AnalyticsFilters,
+        *,
+        payment_breakdown: tuple[RevenueBreakdown, ...] | None = None,
     ) -> PaymentAnalytics:
         rows = self.repository.payment_activity_rows(connection, filters)
         period_aggregates = self.repository.payment_period_aggregates(connection, filters)
         return build_payment_analytics(
             rows,
-            breakdown=self.repository.payment_breakdown(connection, filters),
+            breakdown=payment_breakdown if payment_breakdown is not None else self.repository.payment_breakdown(connection, filters),
             period_aggregates=period_aggregates,
             filters=filters,
         )
@@ -560,6 +725,8 @@ class AnalyticsService:
         connection: Connection,
         filters: AnalyticsFilters,
         totals: AnalyticsTotals,
+        *,
+        previous_totals: AnalyticsTotals | None = None,
     ) -> TrendAnalytics:
         daily_rows = self.repository.trend_rows(
             connection,
@@ -582,16 +749,17 @@ class AnalyticsService:
             filters.granularity,
         )
         hourly_rows = self.repository.hourly_activity_rows(connection, filters)
-        previous_period = previous_comparable_period(filters.date_range)
-        previous_filters = AnalyticsFilters(
-            filters.branch_id,
-            DateRange(
-                previous_period.start_date,
-                previous_period.end_date_exclusive - timedelta(days=1),
-            ),
-            filters.granularity,
-        )
-        previous_totals = self.repository.aggregate_totals(connection, previous_filters)
+        if previous_totals is None:
+            previous_period = previous_comparable_period(filters.date_range)
+            previous_filters = AnalyticsFilters(
+                filters.branch_id,
+                DateRange(
+                    previous_period.start_date,
+                    previous_period.end_date_exclusive - timedelta(days=1),
+                ),
+                filters.granularity,
+            )
+            previous_totals = self.repository.aggregate_totals(connection, previous_filters)
         return build_trend_analytics(
             daily_rows,
             weekly_rows,

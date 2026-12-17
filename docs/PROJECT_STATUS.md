@@ -1,10 +1,19 @@
-﻿# Project status
+# Project status
 
-Updated: 2026-12-14
+Updated: 2026-12-16
 
 ## Current phase
 
-Phase 1 hardening and Phase 2A-2F are complete for the local PKPLY pilot. Phase 3A through Phase 3I are complete and verified. Phase 3 is complete; Phase 4 has not started. Continuous production scheduling remains disabled.
+Phase 0–3 (including Phase 3A–3I) are complete and verified at checkpoint `v0.3.0` (`705330f`). Revised Phase 4 (Streamlit Business Dashboard) is in progress on branch `phase-4-dashboard`. Continuous production scheduling remains disabled.
+
+## Phase 4 progress (Streamlit Business Dashboard)
+
+- **Phase 4 design:** `docs/PHASE_4_DESIGN.md` updated for the Streamlit + Plotly + Pandas + OpenPyXL architecture.
+- **Phase 4A (Streamlit foundation):** Complete and verified (`dashboard/`, `.streamlit/config.toml`, `uv` lock updated, `tests/test_dashboard_foundation.py` passing).
+- **Phase 4B (Executive overview & revenue):** Complete and verified (`dashboard/pages/overview.py`, `dashboard/pages/revenue.py`, `tests/test_dashboard_pages.py` passing).
+- **Phase 4C (Customer analytics & RFM):** Complete and verified (`dashboard/pages/customers.py`, `dashboard/pages/rfm.py`, `AppTest` passing).
+- **Phase 4D (Service, staff & payment analytics):** Complete and verified (`dashboard/pages/services.py`, `dashboard/pages/staff.py`, `dashboard/pages/payments.py`, `AppTest` passing).
+- **Phase 4E–4H:** Pending sequential implementation.
 
 ## Phase 3A analytics foundation
 
