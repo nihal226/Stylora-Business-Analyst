@@ -2,6 +2,8 @@
 """Synchronization status dashboard."""
 
 from __future__ import annotations
+from stylora_iq.config import Settings
+from stylora_iq.scheduler import run_one_time, log_result
 
 import pandas as pd
 import streamlit as st
@@ -15,9 +17,56 @@ from dashboard.config import DashboardConfig
 from dashboard.data_access import (
     load_sync_status,
     get_branch_freshness,
+    clear_analytics_cache,
 )
 from dashboard.formatting import format_int
 
+
+def trigger_manual_sync(branch_id: str) -> None:
+    """Run synchronization using the existing backend."""
+
+    try:
+        settings = Settings.from_environment()
+
+        if settings.branch_id != branch_id:
+            st.warning(
+                "Synchronization is not configured for this branch."
+            )
+            return
+
+        with st.spinner(
+            "Synchronizing Google Sheets with PostgreSQL..."
+        ):
+            result = run_one_time(
+                settings,
+                interactive_auth=False,
+            )
+
+            log_result(result)
+
+        if result.status in {"succeeded", "no_change"}:
+            clear_analytics_cache()
+
+            st.session_state["_sync_success_message"] = (
+                f"Synchronization completed: {result.status}. "
+                f"New bills: {result.inserted:,}. "
+                f"Unchanged bills: {result.unchanged:,}."
+            )
+
+            st.rerun()
+
+        else:
+            st.warning(
+                "Synchronization did not complete successfully. "
+                "Check the synchronization status."
+            )
+
+    except Exception:
+        st.error(
+            "Synchronization could not be completed. "
+            "Check the network connection, OAuth authorization "
+            "and synchronization status."
+        )
 
 def render_page(
     config: DashboardConfig,
@@ -25,6 +74,13 @@ def render_page(
 ) -> None:
 
     st.title("Sync Status")
+    message = st.session_state.pop(
+    "_sync_success_message",
+    None,
+)
+
+    if message:
+        st.success(message)
 
     st.caption(
         f"Branch: {filters.branch_id} | "
@@ -166,27 +222,62 @@ def render_page(
     st.divider()
 
     # Scheduler configuration
-    st.subheader("Automatic Synchronization")
 
-    if status.scheduler_enabled:
-        st.info(
-            "Automatic synchronization is configured as enabled. "
-            "This does not confirm that the scheduler is running."
+    # Scheduler configuration
+    st.subheader("Synchronization Controls")
+
+    try:
+        settings = Settings.from_environment()
+        interval_hours = settings.sync_interval_seconds / 3600
+
+        c1, c2 = st.columns(2)
+
+        c1.metric(
+            "Automatic Sync Interval",
+            f"{interval_hours:g} hours",
         )
-    else:
-        st.info(
-            "Automatic synchronization is disabled. "
-            "Scheduled synchronization will be enabled "
-            "in Phase 5."
+
+        c2.metric(
+            "Startup Synchronization",
+            "Enabled via launcher",
+        )
+
+    except Exception:
+        st.warning(
+            "Synchronization configuration unavailable."
         )
 
     st.caption(
-        "This page is read-only and does not trigger "
-        "Google Sheets synchronization or modify the database."
+        "When launched through run_app.py, the scheduler "
+        "synchronizes on startup and repeats at the "
+        "configured interval while running."
     )
 
-    if st.button("Refresh Status"):
-        st.rerun()
+    st.divider()
+
+    c1, c2 = st.columns(2)
+
+    with c1:
+        if st.button(
+            "Sync Now",
+            type="primary",
+            width="stretch",
+        ):
+            trigger_manual_sync(filters.branch_id)
+
+    with c2:
+        if st.button(
+            "Refresh Status",
+            width="stretch",
+        ):
+            clear_analytics_cache()
+            st.rerun()
+
+    st.caption(
+        "Sync Now reads Google Sheets and updates the "
+        "local PostgreSQL database. "
+        "The original Google Sheet is never modified."
+    )
 
 
 def page() -> None:
