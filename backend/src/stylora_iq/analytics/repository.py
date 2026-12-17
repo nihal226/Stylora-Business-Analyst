@@ -1,6 +1,8 @@
 """Read-only SQLAlchemy queries over the applied branch snapshot."""
 
 from __future__ import annotations
+from collections import defaultdict
+from stylora_iq.normalize import _payment, _section
 
 from dataclasses import dataclass
 from datetime import date, datetime
@@ -402,6 +404,7 @@ class AnalyticsRepository:
             for row in rows
         )
 
+
     def aggregate_by_dimension(
         self,
         connection: Connection,
@@ -411,49 +414,106 @@ class AnalyticsRepository:
         join_condition,
         category_column,
         unmapped_label: str,
+        source_column=None,
+        normalizer=None,
     ) -> tuple[RevenueBreakdown, ...]:
-        category = func.coalesce(category_column, literal(unmapped_label)).label("category")
+
+        source_expr = (
+            source_column
+            if source_column is not None
+            else literal(None)
+        )
+
         rows = connection.execute(
             select(
-                category,
+                category_column,
+                source_expr,
                 func.count(Transaction.transaction_id),
-                func.coalesce(func.sum(Transaction.bill_amount_inr), literal(Decimal("0.00"))),
+                func.coalesce(
+                    func.sum(Transaction.bill_amount_inr),
+                    literal(Decimal("0.00")),
+                ),
             )
             .select_from(Transaction)
             .outerjoin(join_target, join_condition)
             .where(*_conditions(filters))
-            .group_by(category_column)
-            .order_by(category)
+            .group_by(category_column, source_expr)
         ).all()
-        return tuple(
-            RevenueBreakdown(
-                category=str(row.category),
-                bill_count=int(row[1]),
-                recorded_revenue=Decimal(row[2]),
-                average_bill_value=rounded_ratio(Decimal(row[2]), int(row[1])) if row[1] else None,
-            )
-            for row in rows
+
+        grouped = defaultdict(
+            lambda: [0, Decimal("0.00")]
         )
 
-    def section_breakdown(self, connection: Connection, filters: AnalyticsFilters) -> tuple[RevenueBreakdown, ...]:
+        for canonical, source, count, revenue in rows:
+
+            category = canonical
+
+            if not category and normalizer is not None:
+                category = normalizer(source or "")
+
+            category = category or unmapped_label
+
+            grouped[category][0] += int(count)
+            grouped[category][1] += Decimal(revenue)
+
+        return tuple(
+            RevenueBreakdown(
+                category=category,
+                bill_count=count,
+                recorded_revenue=revenue,
+                average_bill_value=(
+                    rounded_ratio(revenue, count)
+                    if count else None
+                ),
+            )
+            for category, (count, revenue)
+            in sorted(grouped.items())
+        )
+
+
+
+    def section_breakdown(
+        self,
+        connection: Connection,
+        filters: AnalyticsFilters,
+    ) -> tuple[RevenueBreakdown, ...]:
+
         return self.aggregate_by_dimension(
             connection,
             filters,
             join_target=SalonSection,
-            join_condition=Transaction.salon_section_id == SalonSection.section_id,
+            join_condition=(
+                Transaction.salon_section_id
+                == SalonSection.section_id
+            ),
             category_column=SalonSection.canonical_label,
             unmapped_label="Unmapped",
+            source_column=Transaction.salon_section_source,
+            normalizer=_section,
         )
 
-    def payment_breakdown(self, connection: Connection, filters: AnalyticsFilters) -> tuple[RevenueBreakdown, ...]:
+
+
+    def payment_breakdown(
+        self,
+        connection: Connection,
+        filters: AnalyticsFilters,
+    ) -> tuple[RevenueBreakdown, ...]:
+
         return self.aggregate_by_dimension(
             connection,
             filters,
             join_target=PaymentMode,
-            join_condition=Transaction.payment_mode_id == PaymentMode.payment_mode_id,
+            join_condition=(
+                Transaction.payment_mode_id
+                == PaymentMode.payment_mode_id
+            ),
             category_column=PaymentMode.canonical_label,
             unmapped_label="Unmapped",
+            source_column=Transaction.payment_mode_source,
+            normalizer=_payment,
         )
+
 
     def service_occurrence_rows(
         self,
@@ -525,50 +585,83 @@ class AnalyticsRepository:
                 transaction_id=row.transaction_id,
                 transaction_date=row.transaction_date,
                 bill_amount=Decimal(row.bill_amount_inr),
-                category=row.canonical_label,
+                category=(
+                    row.canonical_label
+                    or _payment(row.payment_mode_source or "")
+                ),
                 source=row.payment_mode_source,
             )
             for row in rows
         )
+
 
     def payment_period_aggregates(
         self,
         connection: Connection,
         filters: AnalyticsFilters,
     ) -> tuple[PaymentPeriodAggregate, ...]:
+
         period_expr = func.date_trunc(
             literal(filters.granularity.value),
-            cast(Transaction.transaction_date, DateTime(timezone=False)),
+            cast(
+                Transaction.transaction_date,
+                DateTime(timezone=False),
+            ),
         ).label("period_start")
-        category_expr = func.coalesce(
-            PaymentMode.canonical_label,
-            literal("Unmapped"),
-        ).label("category")
+
         rows = connection.execute(
             select(
                 period_expr,
-                category_expr,
+                PaymentMode.canonical_label,
+                Transaction.payment_mode_source,
                 func.count(Transaction.transaction_id),
-                func.coalesce(func.sum(Transaction.bill_amount_inr), literal(Decimal("0.00"))),
+                func.coalesce(
+                    func.sum(Transaction.bill_amount_inr),
+                    literal(Decimal("0.00")),
+                ),
             )
             .select_from(Transaction)
             .outerjoin(
                 PaymentMode,
-                Transaction.payment_mode_id == PaymentMode.payment_mode_id,
+                Transaction.payment_mode_id
+                == PaymentMode.payment_mode_id,
             )
             .where(*_conditions(filters))
-            .group_by(period_expr, category_expr)
-            .order_by(period_expr, category_expr)
+            .group_by(
+                period_expr,
+                PaymentMode.canonical_label,
+                Transaction.payment_mode_source,
+            )
         ).all()
+
+        grouped = defaultdict(
+            lambda: [0, Decimal("0.00")]
+        )
+
+        for period, canonical, source, count, revenue in rows:
+
+            category = (
+                canonical
+                or _payment(source or "")
+                or "Unmapped"
+            )
+
+            key = (period.date(), category)
+
+            grouped[key][0] += int(count)
+            grouped[key][1] += Decimal(revenue)
+
         return tuple(
             PaymentPeriodAggregate(
-                period_start=row.period_start.date(),
-                category=str(row.category),
-                bill_count=int(row[2]),
-                recorded_revenue=Decimal(row[3]),
+                period_start=period,
+                category=category,
+                bill_count=count,
+                recorded_revenue=revenue,
             )
-            for row in rows
+            for (period, category), (count, revenue)
+            in sorted(grouped.items())
         )
+
 
     def staff_activity_rows(
         self,

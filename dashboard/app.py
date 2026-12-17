@@ -83,13 +83,13 @@ def _build_navigation() -> dict[str, list]:
                 ("pages/payments.py", "Payment Analytics", ":material/credit_card:", "payments", False),
             ],
         ),
-        (
-            "Trends & Branches",
-            [
-                ("pages/trends_anomalies.py", "Trends & Anomalies", ":material/monitoring:", "trends-anomalies", False),
-                ("pages/branches.py", "Branch Analytics", ":material/storefront:", "branches", False),
-            ],
-        ),
+            (
+        "Trends & Branches",
+        [
+            ("pages/trends.py", "Business Trends", ":material/monitoring:", "trends", False),
+            ("pages/branches.py", "Branch Analytics", ":material/storefront:", "branches", False),
+        ],
+    ),
         (
             "Governance & Reports",
             [
