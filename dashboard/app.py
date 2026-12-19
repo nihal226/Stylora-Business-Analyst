@@ -90,6 +90,18 @@ def _build_navigation() -> dict[str, list]:
             ("pages/branches.py", "Branch Analytics", ":material/storefront:", "branches", False),
         ],
     ),
+    (
+    "Artificial Intelligence",
+    [
+        (
+            "pages/ai_analyst.py",
+            "AI Business Analyst",
+            ":material/psychology:",
+            "ai-analyst",
+            False,
+        ),
+    ],
+),
         (
             "Governance & Reports",
             [
