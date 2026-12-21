@@ -7,6 +7,7 @@ import os
 import signal
 import subprocess
 import sys
+import socket
 import time
 from pathlib import Path
 
@@ -54,8 +55,28 @@ def stop_process(process: subprocess.Popen | None) -> None:
             process.kill()
             process.wait()
 
+def is_port_available(
+    host: str = "127.0.0.1",
+    port: int = 8501,
+) -> bool:
+    """Check whether the dashboard port is available."""
 
+    with socket.socket(
+        socket.AF_INET,
+        socket.SOCK_STREAM,
+    ) as sock:
+        try:
+            sock.bind((host, port))
+            return True
+        except OSError:
+            return False
 def main() -> int:
+    if not is_port_available():
+        print(
+            "Port 8501 is already in use. "
+            "STYLORA IQ may already be running."
+        )
+        return 1
     env = build_environment()
 
     scheduler = None
@@ -77,7 +98,7 @@ def main() -> int:
     print("=" * 55)
 
     try:
-        print("Starting synchronization scheduler...")
+        print("Starting multi branch synchronization scheduler...")
 
         scheduler = subprocess.Popen(
             [

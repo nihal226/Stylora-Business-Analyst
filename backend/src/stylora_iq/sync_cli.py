@@ -8,30 +8,45 @@ import uuid
 from datetime import datetime
 from decimal import Decimal
 from zoneinfo import ZoneInfo
-
+from stylora_iq.branches import list_branch_ids
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
 from stylora_iq.config import Settings
 from stylora_iq.db.connection import create_app_engine
 from stylora_iq.db.models import AuditLog, SyncRun
-from stylora_iq.pipeline import prepare_snapshot, print_preview, reconcile_rows, persist_initial_snapshot
+from stylora_iq.branches import (
+    get_branch_config,
+    list_branch_ids,
+)
+from stylora_iq.pipeline import (
+    prepare_snapshot,
+    print_preview,
+    reconcile_rows,
+    persist_initial_snapshot,
+    _validate_snapshot_branch,
+)
 from stylora_iq.sheets import GoogleSheetsReader
 from stylora_iq.review import list_candidates, resolve_candidate
 from stylora_iq.scheduler import run_continuously, run_one_time, synchronization_status, log_result
 from stylora_iq.sync_engine import SyncFailure, run_once, safe_diagnostic_code
-from stylora_iq.db.models import SyncRun
 
 
 def _read_snapshot(settings: Settings):
-    reader = GoogleSheetsReader(settings.oauth_client_secrets_path, settings.oauth_token_key)
-    values = reader.read_values(settings.spreadsheet_id, settings.worksheet_name)
+    reader = GoogleSheetsReader(
+        settings.oauth_client_secrets_path,
+        settings.oauth_token_key,
+    )
+
+    values = reader.read_values(
+        settings.spreadsheet_id,
+        settings.worksheet_name,
+        cell_range=settings.cell_range,
+    )
+
     return prepare_snapshot(values, settings)
 
 
-def _require_pkply(settings: Settings) -> None:
-    if settings.branch_id != "PKPLY" or settings.worksheet_name != "Income":
-        raise ValueError("This pilot CLI is restricted to branch PKPLY and the Income worksheet.")
 
 
 def _print_monthly(reconciliation) -> None:
@@ -39,95 +54,333 @@ def _print_monthly(reconciliation) -> None:
         print(f"{month}: {reconciliation.monthly_counts[month]} bills; INR {reconciliation.monthly_amounts[month]:.2f}")
 
 
-def _record_failed_snapshot(snapshot, error_code: str) -> None:
-    """Best-effort sanitized failed run record after the business transaction rolls back."""
+
+def _record_failed_snapshot(
+    snapshot,
+    error_code: str,
+) -> None:
+    """Record a sanitized branch-specific failed attempt."""
+
+    branch_id = _validate_snapshot_branch(snapshot)
     run_id = uuid.uuid4()
     engine = create_app_engine(database_name="stylora_iq")
+
     try:
         with Session(engine) as session, session.begin():
+
             run = SyncRun(
-                sync_run_id=run_id, branch_id="PKPLY", status="failed",
-                snapshot_digest=snapshot.snapshot_digest if snapshot else None,
-                rows_observed=snapshot.source_rows if snapshot else 0,
-                rows_accepted=len(snapshot.transactions) if snapshot else 0,
-                rows_rejected=len(snapshot.rejected) if snapshot else 0,
-                rows_quarantined=len(snapshot.quarantined) if snapshot else 0,
+                sync_run_id=run_id,
+                branch_id=branch_id,
+                status="failed",
+                snapshot_digest=snapshot.snapshot_digest,
+                rows_observed=snapshot.source_rows,
+                rows_accepted=len(snapshot.transactions),
+                rows_rejected=len(snapshot.rejected),
+                rows_quarantined=len(snapshot.quarantined),
                 error_code=error_code,
-                finished_at=datetime.now(ZoneInfo("Asia/Kolkata")),
+                finished_at=datetime.now(
+                    ZoneInfo("Asia/Kolkata")
+                ),
             )
+
             session.add(run)
             session.flush()
-            session.add(AuditLog(
-                branch_id="PKPLY", sync_run_id=run_id, entity_type="sync_run",
-                entity_id=run_id, action="sync_attempt_failed", changed_fields=[error_code],
-            ))
+
+            session.add(
+                AuditLog(
+                    branch_id=branch_id,
+                    sync_run_id=run_id,
+                    entity_type="sync_run",
+                    entity_id=run_id,
+                    action="sync_attempt_failed",
+                    changed_fields=[error_code],
+                )
+            )
+
     except Exception:
         pass
+
     finally:
         engine.dispose()
 
 
-def _initial_command() -> int:
-    settings = Settings.from_environment()
-    _require_pkply(settings)
+
+
+def _initial_command(branch_id: str = "PKPLY") -> int:
+
+    settings = Settings.for_branch(branch_id)
+    branch_id = settings.branch_id
+
     if not settings.customer_id_secret:
-        raise ValueError("CUSTOMER_ID_SECRET is not configured in the ignored local .env; initial persistence is blocked.")
+        raise ValueError(
+            "CUSTOMER_ID_SECRET is not configured. "
+            "Initial persistence is blocked."
+        )
+
     snapshot = _read_snapshot(settings)
-    reconciliation = reconcile_rows(snapshot.transactions)
-    # Source-only checks before any write to the main database.
-    print_preview(snapshot, reconciliation)
+
+    if _validate_snapshot_branch(snapshot) != branch_id:
+        raise ValueError(
+            "Initial snapshot branch mismatch."
+        )
+
+    reconciliation = reconcile_rows(
+        snapshot.transactions
+    )
+
+    print_preview(
+        snapshot,
+        reconciliation,
+        branch_id=branch_id,
+    )
+
     _print_monthly(reconciliation)
+
     if not snapshot.transactions:
-        raise ValueError("The validated source snapshot has no eligible bills; persistence is blocked.")
-    engine = create_app_engine(database_name="stylora_iq")
+        raise ValueError(
+            "The validated source snapshot has no "
+            "eligible bills; persistence is blocked."
+        )
+
+    engine = create_app_engine(
+        database_name="stylora_iq"
+    )
+
     try:
         with engine.connect() as connection:
-            current = connection.execute(text("SELECT current_database(), current_user")).one()
-            if current != ("stylora_iq", "stylora_iq_app"):
-                raise RuntimeError("Application database identity check failed.")
-            counts = connection.execute(text("""
-                SELECT (SELECT count(*) FROM stylora.transactions WHERE branch_id='PKPLY'),
-                       (SELECT count(*) FROM stylora.sync_runs WHERE branch_id='PKPLY')
-            """)).one()
+
+            current = connection.execute(
+                text(
+                    "SELECT current_database(), "
+                    "current_user"
+                )
+            ).one()
+
+            if current != (
+                "stylora_iq",
+                "stylora_iq_app",
+            ):
+                raise RuntimeError(
+                    "Application database identity "
+                    "check failed."
+                )
+
+            branch = connection.execute(
+                text("""
+                    SELECT
+                        is_active,
+                        latest_observed_sync_run_id,
+                        latest_applied_sync_run_id
+                    FROM stylora.branches
+                    WHERE branch_id = :branch_id
+                """),
+                {"branch_id": branch_id},
+            ).mappings().one_or_none()
+
+            if branch is None:
+                raise RuntimeError(
+                    f"Branch {branch_id} is not registered."
+                )
+
+            if not branch["is_active"]:
+                raise RuntimeError(
+                    f"Branch {branch_id} is inactive."
+                )
+
+            if (
+                branch["latest_observed_sync_run_id"]
+                is not None
+                or branch["latest_applied_sync_run_id"]
+                is not None
+            ):
+                raise RuntimeError(
+                    f"Branch {branch_id} already has "
+                    "a synchronization checkpoint."
+                )
+
+            counts = connection.execute(
+                text("""
+                    SELECT
+                        (
+                            SELECT count(*)
+                            FROM stylora.transactions
+                            WHERE branch_id = :branch_id
+                        ),
+                        (
+                            SELECT count(*)
+                            FROM stylora.sync_runs
+                            WHERE branch_id = :branch_id
+                              AND status <> 'failed'
+                        )
+                """),
+                {"branch_id": branch_id},
+            ).one()
+
             if tuple(counts) != (0, 0):
-                raise RuntimeError("Initial persistence is allowed only before any PKPLY sync history or transaction exists.")
-            # Runtime roles intentionally cannot read Alembic's migration table.
-            # Verify required schema markers through catalog metadata instead.
-            markers = connection.execute(text("""
-                SELECT
-                  (SELECT count(*) FROM information_schema.columns
-                   WHERE table_schema='stylora' AND table_name='transactions' AND column_name='staff_source'),
-                  (SELECT count(*) FROM information_schema.columns
-                   WHERE table_schema='stylora' AND table_name='transaction_revisions' AND column_name='new_staff_source')
-            """)).one()
+                raise RuntimeError(
+                    f"Branch {branch_id} already has "
+                    "transactions or non-failed sync history."
+                )
+
+            markers = connection.execute(
+                text("""
+                    SELECT
+                        (
+                            SELECT count(*)
+                            FROM information_schema.columns
+                            WHERE table_schema = 'stylora'
+                              AND table_name = 'transactions'
+                              AND column_name = 'staff_source'
+                        ),
+                        (
+                            SELECT count(*)
+                            FROM information_schema.columns
+                            WHERE table_schema = 'stylora'
+                              AND table_name =
+                                  'transaction_revisions'
+                              AND column_name =
+                                  'new_staff_source'
+                        )
+                """)
+            ).one()
+
             if tuple(markers) != (1, 1):
-                raise RuntimeError("Database schema revision is not the expected Phase 2C version.")
+                raise RuntimeError(
+                    "Database schema revision is not "
+                    "the expected version."
+                )
+
         with Session(engine) as session:
+
             try:
                 with session.begin():
-                    run_id, actual = persist_initial_snapshot(session, snapshot)
+
+                    run_id, actual = (
+                        persist_initial_snapshot(
+                            session,
+                            snapshot,
+                        )
+                    )
+
             except Exception:
+
                 session.rollback()
-                _record_failed_snapshot(snapshot, "initial_persistence_failed")
+
+                _record_failed_snapshot(
+                    snapshot,
+                    "initial_persistence_failed",
+                )
+
                 raise
-        print("Initial snapshot committed atomically after the source preview passed.")
+
+        print(f"Branch: {branch_id}")
+
+        print(
+            "Initial snapshot committed atomically "
+            "after the source preview passed."
+        )
+
         print(f"Sync run: {run_id}")
-        print(f"Reconciled bills: {actual.transaction_count}; revenue: INR {actual.revenue:.2f}")
-        print(f"Rejected: {len(snapshot.rejected)}; quarantined: {len(snapshot.quarantined)}")
-        print("Customer names, mobile numbers, raw rows, OAuth data, and secrets were not displayed.")
+
+        print(
+            f"Reconciled bills: "
+            f"{actual.transaction_count}; "
+            f"revenue: INR {actual.revenue:.2f}"
+        )
+
+        print(
+            f"Rejected: {len(snapshot.rejected)}; "
+            f"quarantined: {len(snapshot.quarantined)}"
+        )
+
+        print(
+            "Customer names, mobile numbers, raw rows, "
+            "OAuth data, and secrets were not displayed."
+        )
+
     finally:
         engine.dispose()
+
     return 0
 
 
-def _preview_command() -> int:
-    settings = Settings.from_environment()
-    _require_pkply(settings)
-    snapshot = _read_snapshot(settings)
-    totals = reconcile_rows(snapshot.transactions)
-    print_preview(snapshot, totals)
-    _print_monthly(totals)
-    return 0
+
+
+def _preview_command(args) -> int:
+
+    branch_ids = (
+        list_branch_ids()
+        if args.all
+        else (args.branch or "PKPLY",)
+    )
+
+    successful_branches = []
+    failed_branches = []
+
+    for branch_id in branch_ids:
+
+        try:
+            settings = Settings.for_branch(branch_id)
+
+            if not settings.customer_id_secret:
+                raise ValueError(
+                    "CUSTOMER_ID_SECRET is not configured."
+                )
+
+            snapshot = _read_snapshot(settings)
+
+            totals = reconcile_rows(
+                snapshot.transactions
+            )
+
+            print_preview(
+                snapshot,
+                totals,
+                branch_id=settings.branch_id,
+            )
+
+            successful_branches.append(branch_id)
+
+        except Exception as exc:
+
+            diagnostic = safe_diagnostic_code(
+                "cli",
+                type(exc).__name__,
+                "cli_error",
+            )
+
+            print(
+                f"Preview failed for {branch_id}: "
+                f"{diagnostic}",
+                file=sys.stderr,
+            )
+
+            failed_branches.append(branch_id)
+
+    print("\n" + "=" * 55)
+    print("PREVIEW EXECUTION SUMMARY")
+    print("=" * 55)
+
+    print(f"Branches requested: {len(branch_ids)}")
+    print(f"Successful previews: {len(successful_branches)}")
+    print(f"Failed previews: {len(failed_branches)}")
+
+    if successful_branches:
+        print(
+            "Successful branches: "
+            + ", ".join(successful_branches)
+        )
+
+    if failed_branches:
+        print(
+            "Failed branches: "
+            + ", ".join(failed_branches)
+        )
+
+    print("No database writes performed.")
+
+    return 1 if failed_branches else 0
+
 
 
 def _status_command(settings: Settings) -> int:
@@ -150,132 +403,638 @@ def _status_command(settings: Settings) -> int:
     return 0
 
 
+
 def _review_command(args) -> int:
-    settings = Settings.from_environment()
-    _require_pkply(settings)
-    engine = create_app_engine(database_name="stylora_iq")
+
+    settings = Settings.for_branch(
+        args.branch or "PKPLY"
+    )
+
+    branch_id = settings.branch_id
+
+    engine = create_app_engine(
+        database_name="stylora_iq"
+    )
+
     try:
         if args.review_action == "list":
+
+            print(f"Branch: {branch_id}")
+
             with Session(engine) as session:
-                for candidate in list_candidates(session, "PKPLY", pending_only=not args.all):
-                    print(f"{candidate.candidate_id} | {candidate.candidate_type} | {candidate.status} | {candidate.reason_code} | occurrence {candidate.occurrence_id or '-'}")
-            print("Candidate fingerprints and source/customer values are not displayed.")
+
+                candidates = list_candidates(
+                    session,
+                    branch_id,
+                    pending_only=not args.all,
+                )
+
+                for candidate in candidates:
+
+                    print(
+                        f"{candidate.candidate_id} | "
+                        f"{candidate.candidate_type} | "
+                        f"{candidate.status} | "
+                        f"{candidate.reason_code} | "
+                        f"occurrence "
+                        f"{candidate.occurrence_id or '-'}"
+                    )
+
+                print(
+                    f"Candidates found: {len(candidates)}"
+                )
+
+            print(
+                "Candidate fingerprints and source/customer "
+                "values are not displayed."
+            )
+
             return 0
+
         candidate_id = uuid.UUID(args.candidate_id)
+
+        if not settings.customer_id_secret:
+            raise ValueError(
+                "CUSTOMER_ID_SECRET is not configured."
+            )
+
         snapshot = _read_snapshot(settings)
+
+        if _validate_snapshot_branch(snapshot) != branch_id:
+            raise ValueError(
+                "Review snapshot branch mismatch."
+            )
+
         with Session(engine) as session:
+
             with session.begin():
-                message = resolve_candidate(session, candidate_id, decision=args.decision, reviewer=args.reviewer, snapshot=snapshot)
+
+                message = resolve_candidate(
+                    session,
+                    candidate_id,
+                    decision=args.decision,
+                    reviewer=args.reviewer,
+                    snapshot=snapshot,
+                )
+
+        print(f"Branch: {branch_id}")
         print(message)
-        print("No customer names, mobile numbers, raw rows, tokens, or credentials were displayed.")
+
+        print(
+            "No customer names, mobile numbers, raw rows, "
+            "tokens, or credentials were displayed."
+        )
+
         return 0
+
     finally:
         engine.dispose()
 
 
-def _financial_state():
-    engine = create_app_engine(database_name="stylora_iq")
+
+def _financial_state(branch_id: str = "PKPLY"):
+
+    branch_id = get_branch_config(branch_id).branch_id
+
+    engine = create_app_engine(
+        database_name="stylora_iq"
+    )
+
     try:
         with engine.connect() as connection:
-            row = connection.execute(text("""
-                SELECT count(*), coalesce(sum(bill_amount_inr),0)
-                FROM stylora.transactions WHERE branch_id='PKPLY' AND is_active=true
-            """)).one()
-            pending = connection.execute(text("SELECT count(*) FROM stylora.sync_review_candidates WHERE branch_id='PKPLY' AND status='pending'")).scalar_one()
-            return int(row[0]), Decimal(row[1]), int(pending)
+
+            row = connection.execute(
+                text("""
+                    SELECT
+                        count(*),
+                        coalesce(sum(bill_amount_inr), 0)
+                    FROM stylora.transactions
+                    WHERE branch_id = :branch_id
+                      AND is_active = true
+                """),
+                {"branch_id": branch_id},
+            ).one()
+
+            pending = connection.execute(
+                text("""
+                    SELECT count(*)
+                    FROM stylora.sync_review_candidates
+                    WHERE branch_id = :branch_id
+                      AND status = 'pending'
+                """),
+                {"branch_id": branch_id},
+            ).scalar_one()
+
+            return (
+                int(row[0]),
+                Decimal(row[1]),
+                int(pending),
+            )
+
     finally:
         engine.dispose()
 
 
-def _idempotence_command() -> int:
-    settings = Settings.from_environment()
-    _require_pkply(settings)
+
+
+def _idempotence_command(
+    branch_id: str = "PKPLY",
+) -> int:
+
+    settings = Settings.for_branch(branch_id)
+    branch_id = settings.branch_id
+
+    if not settings.customer_id_secret:
+        raise ValueError(
+            "CUSTOMER_ID_SECRET is not configured."
+        )
+
     snapshot = _read_snapshot(settings)
+
+    if _validate_snapshot_branch(snapshot) != branch_id:
+        raise ValueError(
+            "Idempotence snapshot branch mismatch."
+        )
+
     source = reconcile_rows(snapshot.transactions)
-    print_preview(snapshot, source)
-    before = _financial_state()
+
+    print_preview(
+        snapshot,
+        source,
+        branch_id=branch_id,
+    )
+
+    before = _financial_state(branch_id)
+
     fetch_same_capture = lambda: snapshot
-    first = run_once(settings, snapshot_fetcher=fetch_same_capture, api_calls_per_read=0)
-    after_first = _financial_state()
-    if first.status in {"succeeded", "no_change"} and after_first[2] == 0:
-        from sqlalchemy.orm import Session
+
+    first = run_once(
+        settings,
+        snapshot_fetcher=fetch_same_capture,
+        api_calls_per_read=0,
+    )
+
+    after_first = _financial_state(branch_id)
+
+    if (
+        first.status in {"succeeded", "no_change"}
+        and after_first[2] == 0
+    ):
+
         from stylora_iq.pipeline import reconcile_database
-        from stylora_iq.db.connection import create_app_engine as engine_factory
-        engine = engine_factory(database_name="stylora_iq")
+
+        engine = create_app_engine(
+            database_name="stylora_iq"
+        )
+
         try:
             with Session(engine) as session:
+
                 with session.begin():
-                    reconcile_database(session, source)
+
+                    reconcile_database(
+                        session,
+                        source,
+                        branch_id=branch_id,
+                    )
+
         finally:
             engine.dispose()
-    second = run_once(settings, snapshot_fetcher=fetch_same_capture, api_calls_per_read=0)
-    after_second = _financial_state()
-    if second.inserted != 0 or after_second[:2] != after_first[:2]:
-        raise RuntimeError("Repeated-snapshot idempotence check failed; database financial state changed on the second run.")
-    print("Same captured source snapshot was synchronized twice.")
-    print(f"Source API calls: 1; first run inserted {first.inserted}; second run inserted {second.inserted}.")
-    print(f"Active PKPLY bills/revenue before: {before[0]} / INR {before[1]:.2f}.")
-    print(f"Active PKPLY bills/revenue after first: {after_first[0]} / INR {after_first[1]:.2f}.")
-    print(f"Active PKPLY bills/revenue after second: {after_second[0]} / INR {after_second[1]:.2f}.")
-    print("No customer names, mobile numbers, raw rows, OAuth data, or secrets were displayed.")
+
+    second = run_once(
+        settings,
+        snapshot_fetcher=fetch_same_capture,
+        api_calls_per_read=0,
+    )
+
+    after_second = _financial_state(branch_id)
+
+    if (
+        second.inserted != 0
+        or after_second[:2] != after_first[:2]
+    ):
+        raise RuntimeError(
+            "Repeated-snapshot idempotence check failed."
+        )
+
+    if (
+        first.status not in {"succeeded", "no_change"}
+        or second.status != "no_change"
+        or after_second[2] != 0
+    ):
+        raise RuntimeError(
+            "Idempotence verification is inconclusive "
+            "because synchronization requires review "
+            "or did not complete successfully."
+        )
+
+    print(f"Branch: {branch_id}")
+
+    print(
+        "Same captured source snapshot "
+        "was synchronized twice."
+    )
+
+    print(
+        f"Source snapshot reads: 1; "
+        f"first run inserted {first.inserted}; "
+        f"second run inserted {second.inserted}."
+    )
+
+    print(
+        f"Active {branch_id} bills/revenue before: "
+        f"{before[0]} / INR {before[1]:.2f}."
+    )
+
+    print(
+        f"Active {branch_id} bills/revenue after first: "
+        f"{after_first[0]} / INR {after_first[1]:.2f}."
+    )
+
+    print(
+        f"Active {branch_id} bills/revenue after second: "
+        f"{after_second[0]} / INR {after_second[1]:.2f}."
+    )
+
+    print("Idempotence verification passed.")
+
+    print(
+        "No customer names, mobile numbers, raw rows, "
+        "OAuth data, or secrets were displayed."
+    )
+
     return 0
+
+def _add_branch_arguments(parser, allow_all=False):
+
+    scope = parser.add_mutually_exclusive_group()
+
+    scope.add_argument(
+        "--branch",
+        type=str.upper,
+        choices=list_branch_ids(),
+        help="select a specific branch",
+    )
+
+    if allow_all:
+        scope.add_argument(
+            "--all",
+            action="store_true",
+            help="select all configured branches",
+        )
+
+def _once_command(args) -> int:
+
+    branch_ids = (
+        list_branch_ids()
+        if args.all
+        else (args.branch or "PKPLY",)
+    )
+
+    successful = []
+    failed = []
+    skipped = []
+
+    for branch_id in branch_ids:
+
+        print(f"\nSynchronizing branch: {branch_id}")
+
+        try:
+            settings = Settings.for_branch(branch_id)
+
+            status = synchronization_status(settings)
+
+            if not status["latest_applied_sync_run_id"]:
+
+                print(
+                    f"Skipping {branch_id}: "
+                    "initial ingestion is not completed."
+                )
+
+                skipped.append(branch_id)
+                continue
+
+            result = run_one_time(
+                settings,
+                interactive_auth=True,
+            )
+
+            print(
+                f"Branch: {branch_id}; "
+                f"status: {result.status}; "
+                f"accepted: {result.accepted}; "
+                f"inserted: {result.inserted}; "
+                f"unchanged: {result.unchanged}; "
+                f"pending review: {result.pending_review}; "
+                f"rejected: {result.rejected}; "
+                f"quarantined: {result.quarantined}"
+            )
+
+            if result.status in {
+                "succeeded",
+                "no_change",
+                "review_required",
+            }:
+                successful.append(branch_id)
+            else:
+                failed.append(branch_id)
+
+        except SyncFailure as exc:
+
+            failed.append(branch_id)
+
+            print(
+                f"Synchronization failed for {branch_id}: "
+                f"{exc.category}",
+                file=sys.stderr,
+            )
+
+            if exc.category == "reauthorization_required":
+                print(
+                    "OAuth reauthorization is required. "
+                    "Remaining branches were not attempted."
+                )
+                break
+
+        except Exception as exc:
+
+            failed.append(branch_id)
+
+            diagnostic = safe_diagnostic_code(
+                "cli",
+                type(exc).__name__,
+                "sync_operation_failed",
+            )
+
+            print(
+                f"Synchronization failed for {branch_id}: "
+                f"{diagnostic}",
+                file=sys.stderr,
+            )
+
+    print("\n" + "=" * 55)
+    print("SYNCHRONIZATION SUMMARY")
+    print("=" * 55)
+
+    print(f"Requested: {len(branch_ids)}")
+    print(f"Successful: {len(successful)}")
+    print(f"Failed: {len(failed)}")
+    print(f"Skipped: {len(skipped)}")
+
+    not_attempted = (
+        len(branch_ids)
+        - len(successful)
+        - len(failed)
+        - len(skipped)
+    )
+
+    print(f"Not attempted: {not_attempted}")
+
+    if successful:
+        print("Successful branches: " + ", ".join(successful))
+
+    if failed:
+        print("Failed branches: " + ", ".join(failed))
+
+    if skipped:
+        print("Skipped branches: " + ", ".join(skipped))
+
+    return 1 if failed or not successful else 0
+
+def _status_scope_command(args) -> int:
+
+    branch_ids = (
+        list_branch_ids()
+        if args.all
+        else (args.branch or "PKPLY",)
+    )
+
+    failed = []
+
+    for branch_id in branch_ids:
+
+        print("\n" + "=" * 55)
+
+        try:
+            settings = Settings.for_branch(branch_id)
+
+            _status_command(settings)
+
+        except Exception as exc:
+
+            failed.append(branch_id)
+
+            diagnostic = safe_diagnostic_code(
+                "cli",
+                type(exc).__name__,
+                "cli_error",
+            )
+
+            print(
+                f"Status unavailable for {branch_id}: "
+                f"{diagnostic}",
+                file=sys.stderr,
+            )
+
+    return 1 if failed else 0
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(prog="stylora-sync", description="STYLORA IQ local synchronization operations")
-    sub = parser.add_subparsers(dest="command", required=True)
-    sub.add_parser("preview", help="read and reconcile a sanitized source snapshot without database writes")
-    sub.add_parser("initial", help="preview, reconcile, and atomically persist the initial PKPLY snapshot")
-    sub.add_parser("once", help="run one full-snapshot synchronization")
-    sub.add_parser("verify-idempotence", help="capture one read-only snapshot and sync that same snapshot twice")
-    sub.add_parser("daemon", help="start opt-in continuous synchronization; Ctrl+C stops gracefully")
-    sub.add_parser("status", help="show latest sanitized synchronization status")
-    review = sub.add_parser("review", help="list or resolve sanitized sync review candidates")
-    review_sub = review.add_subparsers(dest="review_action", required=True)
-    review_list = review_sub.add_parser("list", help="list pending candidates")
-    review_list.add_argument("--all", action="store_true", help="include resolved candidates")
-    resolve = review_sub.add_parser("resolve", help="authorize one current candidate decision")
+
+    parser = argparse.ArgumentParser(
+        prog="stylora-sync",
+        description="STYLORA IQ local synchronization operations",
+    )
+
+    sub = parser.add_subparsers(
+        dest="command",
+        required=True,
+    )
+
+    # Preview
+    preview = sub.add_parser(
+        "preview",
+        help="read and reconcile snapshots without database writes",
+    )
+
+    _add_branch_arguments(preview, allow_all=True)
+
+    # Initial ingestion
+    initial = sub.add_parser(
+        "initial",
+        help="atomically persist the initial branch snapshot",
+    )
+
+    _add_branch_arguments(initial)
+
+    # One-time synchronization
+    once = sub.add_parser(
+        "once",
+        help="run full-snapshot synchronization",
+    )
+
+    _add_branch_arguments(once, allow_all=True)
+
+    # Idempotence verification
+    idempotence = sub.add_parser(
+        "verify-idempotence",
+        help="synchronize the same captured snapshot twice",
+    )
+
+    _add_branch_arguments(idempotence)
+
+    # Continuous synchronization
+    sub.add_parser(
+        "daemon",
+        help="start continuous synchronization for all branches",
+    )
+
+    # Synchronization status
+    status = sub.add_parser(
+        "status",
+        help="show sanitized synchronization status",
+    )
+
+    _add_branch_arguments(status, allow_all=True)
+
+    # Review commands
+    review = sub.add_parser(
+        "review",
+        help="list or resolve review candidates",
+    )
+
+    review_sub = review.add_subparsers(
+        dest="review_action",
+        required=True,
+    )
+
+    review_list = review_sub.add_parser(
+        "list",
+        help="list review candidates",
+    )
+
+    _add_branch_arguments(review_list)
+
+    review_list.add_argument(
+        "--all",
+        action="store_true",
+        help="include resolved candidates",
+    )
+
+    resolve = review_sub.add_parser(
+        "resolve",
+        help="authorize one candidate decision",
+    )
+
+    _add_branch_arguments(resolve)
+
     resolve.add_argument("candidate_id")
-    resolve.add_argument("--decision", choices=("approve", "reject"), required=True)
-    resolve.add_argument("--reviewer", default="local_operator")
+
+    resolve.add_argument(
+        "--decision",
+        choices=("approve", "reject"),
+        required=True,
+    )
+
+    resolve.add_argument(
+        "--reviewer",
+        default="local_operator",
+    )
+
     args = parser.parse_args()
+
     try:
+
         if args.command == "preview":
-            return _preview_command()
+            return _preview_command(args)
+
         if args.command == "initial":
-            return _initial_command()
+            return _initial_command(
+                args.branch or "PKPLY"
+            )
+
         if args.command == "once":
-            settings = Settings.from_environment()
-            result = run_one_time(settings, interactive_auth=True)
-            log_result(result)
-            print(f"Synchronization finished: {result.status}; accepted {result.accepted}; inserted {result.inserted}; unchanged {result.unchanged}; pending review {result.pending_review}; rejected {result.rejected}; quarantined {result.quarantined}.")
-            return 0
+            return _once_command(args)
+
         if args.command == "verify-idempotence":
-            return _idempotence_command()
+            return _idempotence_command(
+                args.branch or "PKPLY"
+            )
+
         if args.command == "daemon":
+
             import logging
-            logging.basicConfig(level=logging.INFO, format="%(message)s")
-            run_continuously(Settings.from_environment())
+
+            logging.basicConfig(
+                level=logging.INFO,
+                format="%(message)s",
+            )
+
+            run_continuously(
+                Settings.for_branch("PKPLY")
+            )
+
             return 0
+
         if args.command == "status":
-            return _status_command(Settings.from_environment())
+            return _status_scope_command(args)
+
         if args.command == "review":
             return _review_command(args)
+
         return 2
+
     except SyncFailure as exc:
-        print(f"Synchronization stopped: stage={exc.stage}; exception_class={exc.exception_class}; safe_error_code={exc.category}; retries={exc.retry_count}.", file=sys.stderr)
+
+        print(
+            f"Synchronization stopped: "
+            f"stage={exc.stage}; "
+            f"exception_class={exc.exception_class}; "
+            f"safe_error_code={exc.category}; "
+            f"retries={exc.retry_count}.",
+            file=sys.stderr,
+        )
+
         if exc.category == "reauthorization_required":
-            print("Run `stylora-sync preview` interactively to reauthorize OAuth; no repeated browser launch was attempted.", file=sys.stderr)
+
+            print(
+                "Run stylora-sync preview interactively "
+                "to reauthorize OAuth.",
+                file=sys.stderr,
+            )
+
         return 1
+
     except (ValueError, RuntimeError, FileNotFoundError) as exc:
-        diagnostic = safe_diagnostic_code("cli", type(exc).__name__, "cli_error")
-        _stage, safe_class, safe_code = diagnostic.split(":", 2)
-        print(f"Synchronization operation stopped: stage=cli; exception_class={safe_class}; safe_error_code={safe_code}.", file=sys.stderr)
+
+        diagnostic = safe_diagnostic_code(
+            "cli",
+            type(exc).__name__,
+            "cli_error",
+        )
+
+        print(
+            f"Synchronization operation stopped: "
+            f"{diagnostic}",
+            file=sys.stderr,
+        )
+
         return 1
+
     except Exception as exc:
-        diagnostic = safe_diagnostic_code("cli", type(exc).__name__, "sync_operation_failed")
-        _stage, safe_class, safe_code = diagnostic.split(":", 2)
-        print(f"Synchronization operation failed: stage=cli; exception_class={safe_class}; safe_error_code={safe_code}.", file=sys.stderr)
+
+        diagnostic = safe_diagnostic_code(
+            "cli",
+            type(exc).__name__,
+            "sync_operation_failed",
+        )
+
+        print(
+            f"Synchronization operation failed: "
+            f"{diagnostic}",
+            file=sys.stderr,
+        )
+
         return 1
 
 

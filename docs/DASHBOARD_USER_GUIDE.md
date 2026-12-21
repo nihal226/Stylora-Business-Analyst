@@ -59,3 +59,130 @@ The application is intended for authorized local use.
 Do not expose the dashboard to the public internet.
 Business reports should be shared only with authorized
 recipients.
+
+## AI Business Analyst
+
+The AI Business Analyst allows users to ask business
+questions in natural language and receive analytical
+insights and practical recommendations.
+
+### Prerequisites
+
+- PostgreSQL must be running.
+- Ollama must be installed and running.
+- The qwen3.5:9b model must be available locally.
+- STYLORA IQ must be configured correctly.
+
+### Accessing the AI Business Analyst
+
+1. Start STYLORA IQ:
+
+       uv run python run_app.py
+
+2. Open http://localhost:8501.
+3. Select the required branch from the sidebar.
+4. Select the reporting period.
+5. Navigate to Artificial Intelligence.
+6. Open AI Business Analyst.
+7. Enter a business question.
+
+### Example Questions
+
+Revenue:
+- How is the salon performing this month?
+- Compare November revenue with the previous period.
+- Which salon section contributes the most revenue?
+
+Customers:
+- What percentage of customers are repeat customers?
+- How can we improve customer retention?
+
+Services:
+- Which services are most popular?
+- Which service combinations are frequently purchased?
+
+Staff:
+- Summarize staff-associated business performance.
+
+Trends:
+- Which days have the highest recorded revenue?
+- What are the major business trends?
+
+Customer Segmentation:
+- Explain the current RFM customer segments.
+- Suggest ways to improve customer engagement.
+
+### Conversation Management
+
+The AI analyst supports follow-up questions within
+the current conversation.
+
+Use the Clear Conversation button to start a new
+conversation.
+
+Changing the reporting scope resets the conversation.
+
+### Analysis Details
+
+The analysis details section displays:
+
+- Number of LLM calls.
+- Number of analytics tool calls.
+- Analytics tools used.
+- Input and output token usage.
+- Agent execution status.
+
+### Response Time
+
+The AI model runs locally on the host computer.
+
+Response times depend on hardware, model loading,
+question complexity and analytics execution time.
+
+Complex questions may take several minutes.
+
+### Troubleshooting
+
+If the AI analyst fails to respond:
+
+1. Confirm that Ollama is running.
+2. Verify the installed model using:
+
+       ollama list
+
+3. Check local API connectivity using PowerShell:
+
+       Invoke-RestMethod http://localhost:11434/api/tags
+
+4. Confirm PostgreSQL is running.
+5. Retry the question.
+
+### Privacy and Data Handling
+
+The AI analyst is configured to use local Ollama
+inference rather than a cloud LLM API.
+
+Analytics tools are designed to retrieve structured
+business metrics through the existing read-only
+analytics engine.
+
+Avoid entering customer names, phone numbers,
+passwords or other confidential information into
+the chat interface.
+
+An additional privacy review remains deferred.
+
+### Important Limitations
+
+AI-generated insights may contain inaccuracies.
+
+Always verify important numerical claims using
+the existing analytics dashboard.
+
+Recorded revenue does not represent profit.
+
+Staff-associated revenue does not independently
+measure employee productivity.
+
+AI recommendations should support business
+decisions rather than replace human judgment.

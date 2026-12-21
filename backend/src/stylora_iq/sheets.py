@@ -53,10 +53,15 @@ class GoogleSheetsReader:
         if self._credentials is not None and self._token_store is not None:
             self._token_store.set(self._token_key, self._credentials.to_json())
 
-    def read_values(self, spreadsheet_id: str, worksheet_name: str) -> list[list[object]]:
+    def read_values(
+        self,
+        spreadsheet_id: str,
+        worksheet_name: str,
+        cell_range: str = "A2:Q",
+        ) -> list[list]:
         """Read A2:Q so the manually calculated first row is never ingested."""
         escaped_title = worksheet_name.replace("'", "''")
-        requested_range = f"'{escaped_title}'!A2:Q"
+        requested_range = f"'{escaped_title}'!{cell_range}"
         self._refresh_if_needed()
         try:
             response = (
