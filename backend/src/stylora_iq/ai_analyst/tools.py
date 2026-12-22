@@ -735,4 +735,3 @@ class MultiBranchAnalyticsTools:
             raise ToolExecutionError(
                 "Multi-branch analytics execution failed."
             ) from None
-

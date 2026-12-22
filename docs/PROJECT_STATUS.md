@@ -311,3 +311,56 @@ Unnecessary architectural complexity will be avoided.
 - Google OAuth testing-mode authorization may require periodic renewal.
 - Continuous synchronization requires the application to remain running.
 - A complete 20-hour recurrence has not been observed.
+
+
+### Phase 8G — Multi-Branch Dashboard
+
+Status: Complete
+
+Implemented:
+- All Branches and Selected Branch executive overview.
+- Consolidated revenue, bill count and average bill value.
+- Branch performance and revenue contribution charts.
+- Consolidated revenue and bill count trends.
+- Revenue chart formatting in Indian lakhs.
+- Multi-branch synchronization monitoring.
+- Consolidated data quality monitoring.
+- Branch-specific manual synchronization.
+- Removed redundant sidebar branch comparison selector.
+- Alternative charts for branches without salon section data.
+
+Validation:
+- 133 automated tests passed.
+- Zero failures, errors or skips.
+- Existing single-branch analytics preserved.
+- Consolidated dashboard rendering tests added.
+- No database schema changes.
+- No additional dependencies.
+
+Limitations:
+- Global distinct customer counts remain unavailable.
+- Salon section analytics are currently supported only for PKPLY.
+- Consolidated UI tests use a single-branch synthetic fixture.
+- Consolidated trends reconcile totals but do not enforce
+  identical synchronization checkpoints across reports.
+
+
+## Phase 8 — Multi-Branch Integration
+
+Status: Implementation complete; release pending.
+
+- Phase 8A: Complete
+- Phase 8B: Complete
+- Phase 8C: Complete
+- Phase 8D: Complete
+- Phase 8E: Complete
+- Phase 8F: Complete
+- Phase 8G: Complete
+- Phase 8H: Complete
+- Phase 8I: Final release validation
+
+All five branches are integrated into the centralized
+database, dashboard, synchronization scheduler and
+local AI Business Analyst.
+
+Next phase: Phase 9 — Docker and Local Deployment.

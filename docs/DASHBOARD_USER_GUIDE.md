@@ -186,3 +186,59 @@ measure employee productivity.
 
 AI recommendations should support business
 decisions rather than replace human judgment.
+
+
+### Multi-Branch Reporting
+
+The Executive Overview supports two reporting scopes:
+
+- All Branches: Consolidated performance across active branches.
+- Selected Branch: Detailed analytics for the sidebar-selected branch.
+
+The Branch Analytics page allows comparison of selected branches.
+
+The Sync Status and Data Quality pages support consolidated
+and individual branch views.
+
+Manual synchronization applies to the selected branch.
+The automatic scheduler processes all configured branches
+every 20 hours while running.
+
+Salon section charts are available for PKPLY.
+Other branches display alternative business trends because
+their source worksheets do not contain salon section data.
+
+
+## Multi-Branch Operation
+
+### All Branches Mode
+
+Use the consolidated Overview page to monitor total
+recorded revenue, bill counts, average bill value,
+branch contributions and combined revenue trends.
+
+### Selected Branch Mode
+
+Select a branch from the sidebar to access detailed
+revenue, customer, service, staff and trend analytics.
+
+### AI Business Analyst
+
+Choose All Branches for financial comparisons across
+the business.
+
+Choose Selected Branch for detailed branch-specific
+analysis.
+
+Changing the reporting scope resets the conversation.
+
+Always verify AI-generated figures and recommendations
+against the deterministic dashboard.
+
+### Synchronization
+
+Automatic synchronization processes all configured
+branches sequentially every 20 hours after a cycle.
+
+Use the Sync Status page to monitor branch-level
+synchronization and manually refresh a selected branch.
