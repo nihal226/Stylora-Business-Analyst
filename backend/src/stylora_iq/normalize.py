@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from decimal import Decimal, InvalidOperation
 from typing import Mapping
+from stylora_iq.branches import get_branch_config
 from zoneinfo import ZoneInfo
 
 
@@ -72,88 +73,254 @@ def _cell(row: list[object], index: int) -> str:
     return str(_value(row, index)).strip()
 
 
-def validate_headers(header: list[str]) -> None:
-    """Check required fields by position without relying on summary rows."""
+
+def validate_headers(
+    header: list[str],
+    branch_id: str = "PKPLY",
+) -> None:
+    """Validate worksheet headers using branch-specific column mappings."""
+
+    config = get_branch_config(branch_id)
+    columns = config.columns
+
+    # Preserve the original PKPLY validation behavior.
+    if config.branch_id == "PKPLY":
+        required = {
+            1: "Date",
+            2: "Timestamp",
+            4: "Mobile Number",
+            5: "Gender",
+            6: "Staff Name",
+            7: "Work Details",
+            8: "Bill Amount",
+            9: "Payment Mode",
+            12: "Service At",
+        }
+
+        for index, expected in required.items():
+            actual = _cell(header, index).casefold()
+
+            if expected.casefold() not in actual:
+                column = chr(ord("A") + index)
+                raise ValueError(
+                    f"Worksheet schema mismatch at column "
+                    f"{column}; expected a {expected} header."
+                )
+
+        return
+
+    # Accepted header names for additional branches.
     required = {
-        1: "Date",
-        2: "Timestamp",
-        4: "Mobile Number",
-        5: "Gender",
-        6: "Staff Name",
-        7: "Work Details",
-        8: "Bill Amount",
-        9: "Payment Mode",
-        12: "Service At",
+        columns.transaction_date: ("date",),
+        columns.timestamp: ("timestamp",),
+        columns.customer_name: ("customer name", "name"),
+        columns.mobile_number: (
+            "mobile number",
+            "mobile",
+            "number",
+        ),
+        columns.gender: ("gender", "gender *"),
+        columns.staff_name: ("staff name",),
+        columns.services: ("work details [row 1]",),
+        columns.bill_amount: ("bill amount",),
+        columns.payment_mode: (
+            "payment mode",
+            "mode of payment",
+        ),
     }
-    for index, expected in required.items():
+
+    # PBVR has gender values in column F but no header.
+    if config.branch_id == "PBVR":
+        required[columns.gender] = ("", "gender")
+
+    if columns.salon_section is not None:
+        required[columns.salon_section] = ("service at",)
+
+    for index, accepted_headers in required.items():
         actual = _cell(header, index).casefold()
-        if expected.casefold() not in actual:
-            column = chr(ord("A") + index)
-            raise ValueError(f"Worksheet schema mismatch at column {column}; expected a {expected} header.")
+        column = chr(ord("A") + index)
+
+        if index >= len(header) or actual not in accepted_headers:
+            raise ValueError(
+                f"Worksheet schema mismatch for "
+                f"{config.branch_id} at column {column}; "
+                f"expected one of {accepted_headers}."
+            )
 
 
-def _parse_date(value: object, locale: str = "en_US") -> date | None:
-    """Parse ISO dates, Sheets serials, and locale-specific text deterministically."""
+
+
+def _parse_date(
+    value: object,
+    locale: str = "en_US",
+    date_order: str = "legacy",
+) -> date | None:
+    """Parse Sheets serials, ISO dates and configured text dates."""
+
+    if date_order not in {"legacy", "DMY", "MDY"}:
+        raise ValueError("Unsupported date order.")
+
     if not value:
         return None
+
+    # Google Sheets numeric serial dates.
     if isinstance(value, (int, float, Decimal)):
         try:
             serial = float(value)
+
             if not math.isfinite(serial) or serial < 0:
                 return None
-            return (datetime(1899, 12, 30) + timedelta(days=int(serial))).date()
+
+            return (
+                datetime(1899, 12, 30)
+                + timedelta(days=int(serial))
+            ).date()
+
         except (OverflowError, ValueError):
             return None
 
     text_value = str(value).strip()
-    country = locale.replace("-", "_").split("_")[-1].upper()
-    if country in {"US", "PH"}:
-        regional_patterns = ("%m/%d/%Y", "%m-%d-%Y", "%m/%d/%y", "%m-%d-%y")
-        fallback_patterns = ("%d/%m/%Y", "%d-%m-%Y", "%d/%m/%y", "%d-%m-%y")
-    else:
-        regional_patterns = ("%d/%m/%Y", "%d-%m-%Y", "%d/%m/%y", "%d-%m-%y")
-        fallback_patterns = ()
 
-    for pattern in ("%Y-%m-%d", "%Y/%m/%d", *regional_patterns):
+    dmy_patterns = (
+        "%d/%m/%Y",
+        "%d-%m-%Y",
+        "%d/%m/%y",
+        "%d-%m-%y",
+    )
+
+    mdy_patterns = (
+        "%m/%d/%Y",
+        "%m-%d-%Y",
+        "%m/%d/%y",
+        "%m-%d-%y",
+    )
+
+    fallback_patterns = ()
+
+    if date_order == "DMY":
+        regional_patterns = dmy_patterns
+
+    elif date_order == "MDY":
+        regional_patterns = mdy_patterns
+
+    else:
+        # Preserve existing PKPLY locale behavior.
+        country = (
+            locale.replace("-", "_")
+            .split("_")[-1]
+            .upper()
+        )
+
+        if country in {"US", "PH"}:
+            regional_patterns = mdy_patterns
+            fallback_patterns = dmy_patterns
+        else:
+            regional_patterns = dmy_patterns
+
+    for pattern in (
+        "%Y-%m-%d",
+        "%Y/%m/%d",
+        *regional_patterns,
+        *fallback_patterns,
+    ):
         try:
-            return datetime.strptime(text_value, pattern).date()
+            return datetime.strptime(
+                text_value, pattern
+            ).date()
+
         except ValueError:
             continue
-    # The PKPLY source includes text-entered day-first values. Only use this fallback
-    # when the configured month-first order is impossible (e.g. month 24).
-    for pattern in fallback_patterns:
-        try:
-            return datetime.strptime(text_value, pattern).date()
-        except ValueError:
-            continue
+
     try:
-        return datetime.fromisoformat(text_value.replace("Z", "+00:00")).date()
+        return datetime.fromisoformat(
+            text_value.replace("Z", "+00:00")
+        ).date()
+
     except ValueError:
         return None
 
 
-def _parse_timestamp(value: object) -> datetime | None:
+
+
+def _parse_timestamp(
+    value: object,
+    timestamp_order: str = "legacy",
+) -> datetime | None:
+    """Parse Sheets serials and configured timestamp formats."""
+
+    if timestamp_order not in {"legacy", "DMY", "MDY"}:
+        raise ValueError("Unsupported timestamp order.")
+
     if not value:
         return None
+
     if isinstance(value, (int, float, Decimal)):
         try:
             serial = float(value)
+
             if not math.isfinite(serial) or serial < 0:
                 return None
-            return datetime(1899, 12, 30) + timedelta(days=serial)
+
+            return (
+                datetime(1899, 12, 30)
+                + timedelta(days=serial)
+            )
+
         except (OverflowError, ValueError):
             return None
+
     text_value = str(value).strip()
+
+    # ISO timestamps.
     try:
-        return datetime.fromisoformat(text_value.replace("Z", "+00:00"))
+        return datetime.fromisoformat(
+            text_value.replace("Z", "+00:00")
+        )
     except ValueError:
         pass
-    for pattern in ("%d/%m/%Y %H:%M:%S", "%d/%m/%Y %H:%M", "%Y-%m-%d %H:%M:%S"):
+
+    if timestamp_order == "legacy":
+        # Preserve existing PKPLY behavior.
+        patterns = (
+            "%d/%m/%Y %H:%M:%S",
+            "%d/%m/%Y %H:%M",
+            "%Y-%m-%d %H:%M:%S",
+        )
+
+    else:
+        date_patterns = (
+            ("%d/%m/%Y", "%d-%m-%Y",
+             "%d/%m/%y", "%d-%m-%y")
+            if timestamp_order == "DMY"
+            else
+            ("%m/%d/%Y", "%m-%d-%Y",
+             "%m/%d/%y", "%m-%d-%y")
+        )
+
+        time_patterns = (
+            "%H:%M:%S",
+            "%H:%M",
+            "%I:%M:%S %p",
+            "%I:%M %p",
+        )
+
+        patterns = tuple(
+            f"{date_pattern} {time_pattern}"
+            for date_pattern in date_patterns
+            for time_pattern in time_patterns
+        )
+
+    for pattern in patterns:
         try:
-            return datetime.strptime(text_value, pattern)
+            return datetime.strptime(
+                text_value, pattern
+            )
+
         except ValueError:
             continue
+
     return None
+
 
 
 def _parse_amount(value: object) -> Decimal | None:
@@ -239,6 +406,7 @@ def _payment(value: str) -> str | None:
     return None
 
 
+
 def parse_transactions(
     rows: list[list[object]],
     *,
@@ -249,90 +417,188 @@ def parse_transactions(
     business_timezone: str = "Asia/Kolkata",
     as_of_date: date | None = None,
     service_aliases: Mapping[str, str] | None = None,
-    first_source_row_number: int = 3,
+    first_source_row_number: int | None = None,
 ) -> ParseSummary:
-    """Parse snapshot rows, quarantining future-dated valid bills without PII."""
-    cutoff_date = as_of_date or datetime.now(ZoneInfo(business_timezone)).date()
-    approved_aliases = normalize_service_aliases(service_aliases)
+    """Parse branch-specific snapshot rows without retaining customer PII."""
+
+    config = get_branch_config(branch_id)
+    columns = config.columns
+    branch_id = config.branch_id
+
+    if first_source_row_number is None:
+        first_source_row_number = config.first_source_row_number
+
+    cutoff_date = (
+        as_of_date
+        or datetime.now(ZoneInfo(business_timezone)).date()
+    )
+
+    approved_aliases = normalize_service_aliases(
+        service_aliases
+    )
+
     transactions: list[ParsedTransaction] = []
     quarantined: list[QuarantinedTransaction] = []
+    rejected: list[RejectedTransaction] = []
+
     ignored_before_start_date = 0
     invalid_rows = 0
     quality_issue_count = 0
-    rejected: list[RejectedTransaction] = []
 
     for offset, row in enumerate(rows):
+
         source_row_number = first_source_row_number + offset
-        transaction_date = _parse_date(_value(row, 1), date_locale)
-        amount = _parse_amount(_value(row, 8))
+
+        # Transaction date and bill amount.
+        transaction_date = _parse_date(
+            _value(row, columns.transaction_date),
+            date_locale,
+            config.date_order,
+        )
+
+        amount = _parse_amount(
+            _value(row, columns.bill_amount)
+        )
+
+        # Reject invalid transaction dates or amounts.
         if transaction_date is None or amount is None:
+
             invalid_rows += 1
             reasons: list[str] = []
+
             if transaction_date is None:
-                reasons.append("missing_transaction_date" if not _cell(row, 1) else "invalid_transaction_date")
+                reasons.append(
+                    "missing_transaction_date"
+                    if not _cell(row, columns.transaction_date)
+                    else "invalid_transaction_date"
+                )
+
             if amount is None:
-                amount_cell = _cell(row, 8)
-                reasons.append("missing_bill_amount" if not amount_cell else "invalid_bill_amount")
-            rejected.append(RejectedTransaction(source_row_number, tuple(reasons)))
+                reasons.append(
+                    "missing_bill_amount"
+                    if not _cell(row, columns.bill_amount)
+                    else "invalid_bill_amount"
+                )
+
+            rejected.append(
+                RejectedTransaction(
+                    source_row_number,
+                    tuple(reasons),
+                )
+            )
+
             continue
+
+        # Ignore historical transactions before the start date.
         if transaction_date < start_date:
             ignored_before_start_date += 1
             continue
+
+        # Quarantine future-dated transactions.
         if transaction_date > cutoff_date:
+
             quarantined.append(
-                QuarantinedTransaction(source_row_number, transaction_date, amount)
+                QuarantinedTransaction(
+                    source_row_number,
+                    transaction_date,
+                    amount,
+                )
             )
+
             continue
 
-        timestamp_value = _value(row, 2)
-        timestamp = _parse_timestamp(timestamp_value)
+        # Extract branch-specific source fields.
+        timestamp_value = _value(row, columns.timestamp)
+
+        timestamp = _parse_timestamp(
+            timestamp_value,
+            config.timestamp_order,
+        )
+
+        customer_name = _cell(row, columns.customer_name)
+        mobile = _cell(row, columns.mobile_number)
+        gender = _cell(row, columns.gender)
+        staff_name = _cell(row, columns.staff_name)
+        work_details = _cell(row, columns.services)
+        payment_source = _cell(row, columns.payment_mode)
+
+        section_source = (
+            _cell(row, columns.salon_section)
+            if columns.salon_section is not None
+            else ""
+        )
+
+        # Data quality validation.
         flags: list[str] = []
+
         if timestamp_value and timestamp is None:
             flags.append("invalid_submission_timestamp")
-        if not _cell(row, 3):
+
+        if not customer_name:
             flags.append("missing_customer_name")
-        if _cell(row, 4) and _normalized_mobile(_cell(row, 4)) is None:
+
+        if mobile and _normalized_mobile(mobile) is None:
             flags.append("invalid_mobile_number")
-        if not _cell(row, 4):
+
+        if not mobile:
             flags.append("missing_mobile_number")
-        if not _cell(row, 6):
+
+        if not staff_name:
             flags.append("missing_staff_name")
-        if not _cell(row, 7):
+
+        if not work_details:
             flags.append("missing_work_details")
-        if not _cell(row, 9):
+
+        if not payment_source:
             flags.append("missing_payment_mode")
-        if not _cell(row, 12):
+
+        # Only flag missing sections when the source
+        # actually provides a salon section column.
+        if (
+            columns.salon_section is not None
+            and not section_source
+        ):
             flags.append("missing_salon_section")
+
         if amount == 0:
             flags.append("zero_value_bill")
 
-        service_labels = _services(_cell(row, 7))
-        canonical_services = tuple(approved_aliases.get(_service_key(label), label) for label in service_labels)
-        source_payment = _cell(row, 9) or None
-        source_section = _cell(row, 12) or None
+        # Normalize services using approved aliases.
+        service_labels = _services(work_details)
 
-        # Product column L is intentionally not interpreted without an approved catalogue.
-        # Customer Name and Mobile Number are transiently used; neither is returned or logged.
+        canonical_services = tuple(
+            approved_aliases.get(
+                _service_key(label),
+                label,
+            )
+            for label in service_labels
+        )
+
+        # Create standardized transaction.
         transactions.append(
             ParsedTransaction(
                 source_row_number=source_row_number,
                 branch_id=branch_id,
                 transaction_date=transaction_date,
                 submitted_at=timestamp,
-                customer_id=_customer_id(_cell(row, 4), customer_id_secret),
-                gender=_cell(row, 5) or None,
-                staff_name=_cell(row, 6) or None,
-                staff_id=_staff_id(_cell(row, 6)),
+                customer_id=_customer_id(
+                    mobile,
+                    customer_id_secret,
+                ),
+                gender=gender or None,
+                staff_name=staff_name or None,
+                staff_id=_staff_id(staff_name),
                 services=service_labels,
                 normalized_services=canonical_services,
                 bill_amount_inr=amount,
-                payment_mode_source=source_payment,
-                payment_mode=_payment(source_payment or ""),
-                salon_section_source=source_section,
-                salon_section=_section(source_section or ""),
+                payment_mode_source=payment_source or None,
+                payment_mode=_payment(payment_source),
+                salon_section_source=section_source or None,
+                salon_section=_section(section_source),
                 quality_flags=tuple(flags),
             )
         )
+
         quality_issue_count += len(flags)
 
     return ParseSummary(

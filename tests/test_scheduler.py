@@ -16,8 +16,47 @@ RUN_DB = os.getenv("STYLORA_RUN_DB_TESTS") == "1"
 
 
 class SchedulerTests(unittest.TestCase):
+    
     def setUp(self):
-        self.settings=SimpleNamespace(branch_id="PKPLY",sync_interval_seconds=300,max_sync_retries=3)
+        self.settings = SimpleNamespace(
+            branch_id="PKPLY",
+            sync_interval_seconds=300,
+            max_sync_retries=3,
+        )
+
+        self.branch_ids = (
+            "PKPLY",
+            "KGM",
+            "PBVR",
+            "ODKLY",
+            "NDBSRY",
+        )
+
+        self.branch_settings = {
+            branch_id: SimpleNamespace(
+                branch_id=branch_id,
+                sync_interval_seconds=300,
+                max_sync_retries=3,
+            )
+            for branch_id in self.branch_ids
+        }
+
+        branch_patcher = patch(
+            "stylora_iq.scheduler.list_branch_ids",
+            return_value=self.branch_ids,
+        )
+
+        settings_patcher = patch(
+            "stylora_iq.scheduler.Settings.for_branch",
+            side_effect=self.branch_settings.__getitem__,
+        )
+
+        branch_patcher.start()
+        settings_patcher.start()
+
+        self.addCleanup(branch_patcher.stop)
+        self.addCleanup(settings_patcher.stop)
+
 
     def test_transient_api_failures_retry_with_bounded_backoff(self):
         calls=[]; waits=[]

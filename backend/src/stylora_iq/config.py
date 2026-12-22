@@ -8,7 +8,13 @@ from datetime import date
 from pathlib import Path
 
 from dotenv import load_dotenv
+from dataclasses import replace
 
+from stylora_iq.branches import (
+    BranchConfig,
+    get_branch_config,
+    list_branch_ids,
+)
 
 @dataclass(frozen=True)
 class Settings:
@@ -27,6 +33,49 @@ class Settings:
     max_snapshot_reduction_fraction: float
     max_sync_retries: int
 
+    @classmethod
+    def for_branch(cls, branch_id: str) -> "Settings":
+        config = get_branch_config(branch_id)
+        base = cls.from_environment()
+
+        if config.branch_id == "PKPLY":
+            spreadsheet_id = os.getenv("GOOGLE_SHEETS_SPREADSHEET_ID", "").strip()
+        else:
+            spreadsheet_id = os.getenv(f"GOOGLE_SHEETS_SPREADSHEET_ID_{config.branch_id}", "").strip()
+
+        if not spreadsheet_id:
+            raise ValueError(f"Spreadsheet ID is not configured for {config.branch_id}.")
+
+        return replace(
+            base,
+            branch_id=config.branch_id,
+            branch_name=config.branch_name,
+            spreadsheet_id=spreadsheet_id,
+            worksheet_name=config.worksheet_name,
+            worksheet_gid=(
+                base.worksheet_gid
+                if config.branch_id == "PKPLY"
+                else None
+            ),
+        )
+
+    @classmethod
+    def for_all_branches(cls) -> tuple["Settings", ...]:
+        return tuple(
+            cls.for_branch(branch_id)
+            for branch_id in list_branch_ids()
+        )
+    @property
+    def branch_config(self) -> BranchConfig:
+        return get_branch_config(self.branch_id)
+
+    @property
+    def cell_range(self) -> str:
+        return self.branch_config.cell_range
+
+    @property
+    def first_source_row_number(self) -> int:
+        return self.branch_config.first_source_row_number
     @classmethod
     def from_environment(cls) -> "Settings":
         """Load local .env values and validate only Phase 1 settings."""

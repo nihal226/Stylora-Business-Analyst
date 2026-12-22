@@ -176,18 +176,52 @@ def render_page(
 
     c1, c2 = st.columns(2)
 
+
     with c1:
-        st.plotly_chart(
-            px.bar(
-                df,
-                x="Branch",
-                y="Revenue",
-                color="Branch",
-                title="Revenue by Branch",
-                labels={"Revenue": "Revenue (INR)"},
-            ),
-            width="stretch",
+        revenue_df = df.copy()
+
+        revenue_df["Revenue (Lakhs)"] = (
+            revenue_df["Revenue"] / 100000
         )
+
+        revenue_df["Formatted Revenue"] = (
+            revenue_df["Revenue"].apply(format_inr)
+        )
+
+        fig = px.bar(
+            revenue_df,
+            x="Branch",
+            y="Revenue (Lakhs)",
+            color="Branch",
+            title="Revenue by Branch",
+            custom_data=["Formatted Revenue"],
+            color_discrete_sequence=[
+                "#0F766E",
+                "#0284C7",
+                "#D97706",
+                "#475569",
+                "#059669",
+            ],
+        )
+
+        fig.update_yaxes(
+            title_text="Revenue (₹ Lakhs)",
+            ticksuffix="L",
+            tickformat=",.1f",
+        )
+
+        fig.update_traces(
+            hovertemplate=(
+                "%{x}<br>"
+                "Revenue: %{customdata[0]}"
+                "<extra></extra>"
+            )
+        )
+
+        fig.update_layout(showlegend=False)
+
+        st.plotly_chart(fig, width="stretch")
+
 
     with c2:
         st.plotly_chart(

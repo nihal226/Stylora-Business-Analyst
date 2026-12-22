@@ -8,6 +8,12 @@ from typing import Any
 from zoneinfo import ZoneInfo
 from decimal import Decimal, ROUND_HALF_UP
 from datetime import timedelta
+from stylora_iq.analytics.filters import (
+    AnalyticsFilters,
+    BranchAnalyticsFilters,
+    DateRange,
+    Granularity,
+)
 
 from stylora_iq.analytics.filters import (
     AnalyticsFilters,
@@ -98,6 +104,46 @@ def get_tool_definitions() -> list[dict[str, Any]]:
         for name, (_, _, description) in TOOL_REGISTRY.items()
     ]
 
+
+def get_multi_branch_tool_definitions() -> list[dict[str, Any]]:
+    """Return compact multi-branch analytics tool definitions."""
+
+    return [
+        {
+            "type": "function",
+            "function": {
+                "name": "compare_branches",
+                "description": (
+                    "Analyse consolidated business performance "
+                    "and compare branches by revenue, bill count, "
+                    "average bill value, revenue growth, "
+                    "revenue contribution and data availability."
+                ),
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "start_date": {
+                            "type": "string",
+                            "description": (
+                                "Inclusive date, YYYY-MM-DD."
+                            ),
+                        },
+                        "end_date": {
+                            "type": "string",
+                            "description": (
+                                "Inclusive date, YYYY-MM-DD."
+                            ),
+                        },
+                    },
+                    "required": [
+                        "start_date",
+                        "end_date",
+                    ],
+                    "additionalProperties": False,
+                },
+            },
+        }
+    ]
 
 def _limited_rows(
     rows: list,
@@ -496,4 +542,196 @@ class AnalyticsTools:
         except Exception:
             raise ToolExecutionError(
                 "Analytics execution failed."
+            ) from None
+
+class MultiBranchAnalyticsTools:
+    """Execute consolidated analytics for approved branches."""
+
+    def __init__(
+        self,
+        branch_ids: tuple[str, ...],
+        service: AnalyticsService | None = None,
+    ):
+        if not branch_ids:
+            raise ValueError("At least one branch is required.")
+
+        if len(set(branch_ids)) != len(branch_ids):
+            raise ValueError("Duplicate branch IDs are not allowed.")
+
+        self.branch_ids = tuple(branch_ids)
+        self.service = service or AnalyticsService()
+
+    def execute(
+        self,
+        name: str,
+        arguments: dict[str, Any],
+    ) -> dict[str, Any]:
+
+        if name != "compare_branches":
+            raise ToolExecutionError(
+                "Unknown multi-branch analytics tool."
+            )
+
+        if not isinstance(arguments, dict):
+            raise ToolExecutionError(
+                "Invalid tool arguments."
+            )
+
+        allowed = {"start_date", "end_date"}
+
+        if set(arguments) - allowed:
+            raise ToolExecutionError(
+                "Unexpected tool arguments."
+            )
+
+        try:
+            start = date.fromisoformat(
+                arguments["start_date"]
+            )
+
+            end = date.fromisoformat(
+                arguments["end_date"]
+            )
+
+            today = datetime.now(
+                ZoneInfo("Asia/Kolkata")
+            ).date()
+
+            if end > today:
+                raise ValueError("Future reporting date.")
+
+            filters = BranchAnalyticsFilters(
+                branch_ids=self.branch_ids,
+                date_range=DateRange(start, end),
+                granularity=Granularity.MONTHLY,
+            )
+
+            filters.validate(self.service.config)
+
+        except Exception:
+            raise ToolExecutionError(
+                "Invalid multi-branch reporting period."
+            ) from None
+
+        try:
+            report = self.service.get_branch_comparison(
+                filters
+            ).to_dict()
+
+            consolidated = report["consolidated"]
+
+            branch_rows = []
+
+            for branch in report["branches"]:
+
+                freshness = branch.get("freshness") or {}
+                totals = branch.get("totals") or {}
+
+                available = bool(
+                    freshness.get("available")
+                    and branch.get("totals") is not None
+                )
+
+                row = {
+                    "branch_id": branch["branch_id"],
+                    "available": available,
+                    "freshness": _select_fields(
+                        freshness,
+                        (
+                            "available",
+                            "reason_code",
+                            "applied_at",
+                            "age_seconds",
+                        ),
+                    ),
+                }
+
+                if available:
+
+                    row.update(
+                        _select_fields(
+                            totals,
+                            (
+                                "recorded_revenue",
+                                "bill_count",
+                                "average_bill_value",
+                                "customer_identity_coverage_percent",
+                            ),
+                        )
+                    )
+
+                    row.update(
+                        _select_fields(
+                            branch,
+                            (
+                                "previous_period_revenue",
+                                "absolute_growth",
+                                "percentage_growth",
+                                "contribution_percent",
+                            ),
+                        )
+                    )
+
+                branch_rows.append(row)
+
+            available_count = consolidated[
+                "available_branch_count"
+            ]
+
+            selected_count = consolidated[
+                "selected_branch_count"
+            ]
+
+            result = {
+                "tool": name,
+                "scope": "multi_branch",
+                "currency": "INR",
+                "start_date": start.isoformat(),
+                "end_date": end.isoformat(),
+                "available": available_count > 0,
+                "complete_branch_coverage": (
+                    available_count == selected_count
+                ),
+                "selected_branch_count": selected_count,
+                "available_branch_count": available_count,
+                "branches": branch_rows,
+                "limitations": [
+                    "Recorded revenue is not profit.",
+                    "Unavailable branches are excluded from totals.",
+                    "Customer identities are branch-specific.",
+                    "Global distinct customer count is unavailable.",
+                    "Previous-period bill counts and average bill "
+                    "values are not supplied.",
+                    "Revenue growth drivers cannot be determined "
+                    "from revenue growth alone.",
+                    "Branch data freshness may differ.",
+                ],
+            }
+
+            if available_count == 0:
+
+                result["totals"] = None
+
+                result["reason"] = (
+                    "No synchronized branch data available."
+                )
+
+                return result
+
+            result["totals"] = _select_fields(
+                consolidated,
+                (
+                    "recorded_revenue",
+                    "bill_count",
+                    "average_bill_value",
+                    "identified_bill_count",
+                    "identified_customer_coverage_percent",
+                ),
+            )
+
+            return result
+
+        except Exception:
+            raise ToolExecutionError(
+                "Multi-branch analytics execution failed."
             ) from None

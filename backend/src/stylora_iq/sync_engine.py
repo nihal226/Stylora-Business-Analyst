@@ -16,7 +16,7 @@ from zoneinfo import ZoneInfo
 from sqlalchemy import func, select, text
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.orm import Session, selectinload
-
+from stylora_iq.branches import get_branch_config
 from stylora_iq.config import Settings
 from stylora_iq.db.connection import create_app_engine
 from stylora_iq.db.fingerprints import FINGERPRINT_VERSION, transaction_fingerprint
@@ -37,6 +37,7 @@ from stylora_iq.pipeline import (
     _payment_group,
     _section_group,
     _fingerprints,
+    _validate_snapshot_branch,
     insert_snapshot_rows,
     reconcile_database,
     reconcile_rows,
@@ -59,6 +60,7 @@ class SyncResult:
     duration_seconds: float
     api_calls: int
     peak_memory_mb: float
+    branch_id: str = "PKPLY"
 
 
 class SyncFailure(RuntimeError):
@@ -144,34 +146,111 @@ def _insert_candidate(session: Session, *, run_id, branch_id, transaction_id, ca
     return True
 
 
-def _store_diagnostics(session: Session, snapshot: PreparedSnapshot, run_id, transaction_lookup: dict[tuple[int, str, int], uuid.UUID]) -> None:
+
+def _store_diagnostics(
+    session: Session,
+    snapshot: PreparedSnapshot,
+    run_id,
+    transaction_lookup: dict[tuple[int, str, int], uuid.UUID],
+) -> None:
+
+    branch_id = _validate_snapshot_branch(snapshot)
+
+    run = session.get(SyncRun, run_id)
+
+    if run is None or run.branch_id != branch_id:
+        raise RuntimeError(
+            "Diagnostic synchronization branch mismatch."
+        )
+
     issues: list[dict] = []
-    fingerprint_rows, _ = _fingerprints(snapshot.transactions)
+
+    fingerprint_rows, _ = _fingerprints(
+        snapshot.transactions
+    )
+
     for row, digest, occurrence in fingerprint_rows:
-        transaction_id = transaction_lookup.get((FINGERPRINT_VERSION, digest, occurrence))
+
+        transaction_id = transaction_lookup.get(
+            (FINGERPRINT_VERSION, digest, occurrence)
+        )
+
         for code in row.quality_flags:
-            severity = "informational" if code in {"missing_customer_name", "zero_value_bill"} else "warning"
+
+            severity = (
+                "informational"
+                if code in {
+                    "missing_customer_name",
+                    "zero_value_bill",
+                }
+                else "warning"
+            )
+
             issues.append({
-                "branch_id": row.branch_id,
+                "branch_id": branch_id,
                 "sync_run_id": run_id,
                 "transaction_id": transaction_id,
                 "severity": severity,
                 "issue_code": code,
-                "field_name": code.removeprefix("missing_").removeprefix("invalid_"),
+                "field_name": (
+                    code.removeprefix("missing_")
+                    .removeprefix("invalid_")
+                ),
             })
+
     for item in snapshot.quarantined:
-        issues.append({"branch_id": "PKPLY", "sync_run_id": run_id, "transaction_id": None, "severity": "warning", "issue_code": item.reason_code, "field_name": "transaction_date"})
+
+        issues.append({
+            "branch_id": branch_id,
+            "sync_run_id": run_id,
+            "transaction_id": None,
+            "severity": "warning",
+            "issue_code": item.reason_code,
+            "field_name": "transaction_date",
+        })
+
     for item in snapshot.rejected:
+
         for code in item.reason_codes:
-            issues.append({"branch_id": "PKPLY", "sync_run_id": run_id, "transaction_id": None, "severity": "critical", "issue_code": code, "field_name": code.removeprefix("missing_").removeprefix("invalid_")})
+
+            issues.append({
+                "branch_id": branch_id,
+                "sync_run_id": run_id,
+                "transaction_id": None,
+                "severity": "critical",
+                "issue_code": code,
+                "field_name": (
+                    code.removeprefix("missing_")
+                    .removeprefix("invalid_")
+                ),
+            })
+
     for position in range(0, len(issues), 1000):
-        session.execute(pg_insert(DataQualityIssue).values(issues[position:position + 1000]))
-    rejects = [{
-        "branch_id": "PKPLY", "sync_run_id": run_id,
-        "reason_code": "+".join(item.reason_codes), "source_row_number": item.source_row_number,
-    } for item in snapshot.rejected]
+
+        session.execute(
+            pg_insert(DataQualityIssue).values(
+                issues[position:position + 1000]
+            )
+        )
+
+    rejects = [
+        {
+            "branch_id": branch_id,
+            "sync_run_id": run_id,
+            "reason_code": "+".join(item.reason_codes),
+            "source_row_number": item.source_row_number,
+        }
+        for item in snapshot.rejected
+    ]
+
     for position in range(0, len(rejects), 1000):
-        session.execute(pg_insert(RejectedRow).values(rejects[position:position + 1000]))
+
+        session.execute(
+            pg_insert(RejectedRow).values(
+                rejects[position:position + 1000]
+            )
+        )
+
 
 
 def _detect_incomplete(session: Session, snapshot: PreparedSnapshot, settings: Settings) -> bool:
@@ -208,7 +287,37 @@ def reconcile_snapshot_in_transaction(session: Session, snapshot: PreparedSnapsh
         if stage_callback is not None:
             stage_callback(stage_name)
 
-    branch_id = settings.branch_id
+    branch_id = get_branch_config(
+    settings.branch_id
+    ).branch_id
+
+    if settings.branch_id != branch_id:
+        raise ValueError(
+            "Synchronization branch is not canonical."
+        )
+
+    if _validate_snapshot_branch(snapshot) != branch_id:
+        raise ValueError(
+            "Snapshot and settings branch mismatch."
+        )
+
+    if run.branch_id != branch_id:
+        raise ValueError(
+            "Synchronization run branch mismatch."
+        )
+
+    if not session.in_transaction():
+        raise RuntimeError(
+            "Snapshot reconciliation requires an active transaction."
+        )
+
+    branch = session.get(Branch, branch_id)
+
+    if branch is None or not branch.is_active:
+        raise RuntimeError(
+            f"Branch {branch_id} is not registered or active."
+        )
+
     started = time.monotonic()
     mark("compare_snapshot_fingerprints")
     incoming_rows, incoming_counts = _fingerprints(snapshot.transactions)
@@ -333,14 +442,17 @@ def reconcile_snapshot_in_transaction(session: Session, snapshot: PreparedSnapsh
         else:
             mark("insert_transactions")
             add_snapshot = PreparedSnapshot(
-                source_rows=snapshot.source_rows,
-                transactions=tuple(item[0] for item in additions),
-                quarantined=snapshot.quarantined,
-                rejected=snapshot.rejected,
-                snapshot_digest=snapshot.snapshot_digest,
-                fingerprint_counts=Counter(incoming_counts),
-                parse_summary=snapshot.parse_summary,
-            )
+    source_rows=snapshot.source_rows,
+    transactions=tuple(
+        item[0] for item in additions
+    ),
+    quarantined=snapshot.quarantined,
+    rejected=snapshot.rejected,
+    snapshot_digest=snapshot.snapshot_digest,
+    fingerprint_counts=Counter(incoming_counts),
+    parse_summary=snapshot.parse_summary,
+    branch_id=branch_id,
+)
             inserted = insert_snapshot_rows(
                 session, add_snapshot, run_id=run.sync_run_id, write_diagnostics=False,
                 fingerprinted_rows=additions,
@@ -383,9 +495,23 @@ def reconcile_snapshot_in_transaction(session: Session, snapshot: PreparedSnapsh
     session.add(AuditLog(branch_id=branch_id, sync_run_id=run.sync_run_id,
         entity_type="sync_run", entity_id=run.sync_run_id,
         action=f"sync_{status}", changed_fields=["snapshot_observed", "business_state_applied" if status in {"succeeded", "no_change"} else "business_state_unchanged"]))
-    return SyncResult(run.sync_run_id, status, snapshot.source_rows, len(snapshot.transactions), inserted, unchanged,
-                      0, pending_count, len(snapshot.rejected), len(snapshot.quarantined), run.retry_count,
-                      time.monotonic() - started, 1, 0.0)
+    return SyncResult(
+    sync_run_id=run.sync_run_id,
+    status=status,
+    source_rows=snapshot.source_rows,
+    accepted=len(snapshot.transactions),
+    inserted=inserted,
+    unchanged=unchanged,
+    corrected=0,
+    pending_review=pending_count,
+    rejected=len(snapshot.rejected),
+    quarantined=len(snapshot.quarantined),
+    retry_count=run.retry_count,
+    duration_seconds=time.monotonic() - started,
+    api_calls=1,
+    peak_memory_mb=0.0,
+    branch_id=branch_id,
+)
 
 
 def _error_category(exc: Exception) -> str:
@@ -430,8 +556,14 @@ def read_with_retries(fetch: Callable, settings: Settings, *, sleep=time.sleep, 
 def run_once(settings: Settings, *, snapshot_fetcher: Callable[[], PreparedSnapshot],
              api_calls_per_read: int = 1) -> SyncResult:
     """Fetch and synchronize one complete snapshot under a session-level branch lock."""
-    if settings.branch_id != "PKPLY":
-        raise ValueError("This synchronization engine is restricted to PKPLY.")
+    branch_id = get_branch_config(
+    settings.branch_id
+    ).branch_id
+
+    if settings.branch_id != branch_id:
+        raise ValueError(
+            "Synchronization branch is not canonical."
+        )
     engine = create_app_engine(database_name="stylora_iq")
     connection = engine.connect()
     lock_key = int.from_bytes(hashlib.sha256(f"stylora:{settings.branch_id}".encode()).digest()[:8], "big", signed=True)
@@ -451,11 +583,44 @@ def run_once(settings: Settings, *, snapshot_fetcher: Callable[[], PreparedSnaps
         acquired = bool(connection.execute(text("SELECT pg_try_advisory_lock(:key)"), {"key": lock_key}).scalar_one())
         connection.commit()
         if not acquired:
-            raise RuntimeError("A PKPLY synchronization is already running.")
+            raise RuntimeError(
+                f"A {branch_id} synchronization is already running."
+            )
+        
         stage = "attempt_initialization"
+
         with session.begin():
-            recover_interrupted_runs(session, settings.branch_id)
-            session.add(SyncRun(sync_run_id=run_id, branch_id=settings.branch_id, status="started"))
+
+            branch = session.get(Branch, branch_id)
+
+            if branch is None:
+                raise RuntimeError(
+                    f"Branch {branch_id} is not registered."
+                )
+
+            if not branch.is_active:
+                raise RuntimeError(
+                    f"Branch {branch_id} is inactive."
+                )
+
+            if branch.latest_applied_sync_run_id is None:
+                raise RuntimeError(
+                    f"Branch {branch_id} requires initial ingestion."
+                )
+
+            recover_interrupted_runs(
+                session,
+                branch_id,
+            )
+
+            session.add(
+                SyncRun(
+                    sync_run_id=run_id,
+                    branch_id=branch_id,
+                    status="started",
+                )
+            )
+
         stage = "source_fetch"
         try:
             snapshot, retries = read_with_retries(snapshot_fetcher, settings)

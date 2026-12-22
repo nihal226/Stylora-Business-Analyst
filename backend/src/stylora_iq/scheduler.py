@@ -6,12 +6,12 @@ import json
 import logging
 import signal
 import threading
-import time
+
 from collections.abc import Callable
 
 from sqlalchemy import text
-from sqlalchemy.orm import Session
 
+from stylora_iq.branches import list_branch_ids
 from stylora_iq.config import Settings
 from stylora_iq.db.connection import create_app_engine
 from stylora_iq.oauth import WindowsCredentialStore
@@ -20,17 +20,32 @@ from stylora_iq.sync_engine import SyncResult, run_once
 from stylora_iq.sheets import GoogleSheetsReader
 
 
-def _reader_fetcher(settings: Settings, *, interactive_auth: bool) -> Callable:
+
+def _reader_fetcher(
+    settings: Settings,
+    *,
+    interactive_auth: bool,
+) -> Callable:
+
     def fetch():
+
         reader = GoogleSheetsReader(
             settings.oauth_client_secrets_path,
             settings.oauth_token_key,
             allow_interactive_auth=interactive_auth,
             request_timeout_seconds=30,
         )
-        values = reader.read_values(settings.spreadsheet_id, settings.worksheet_name)
+
+        values = reader.read_values(
+            settings.spreadsheet_id,
+            settings.worksheet_name,
+            cell_range=settings.cell_range,
+        )
+
         return prepare_snapshot(values, settings)
+
     return fetch
+
 
 
 def run_one_time(settings: Settings, *, interactive_auth: bool = True) -> SyncResult:
@@ -76,7 +91,7 @@ def log_result(result: SyncResult) -> None:
     payload = {
         "event": "stylora.sync.completed",
         "sync_run_id": str(result.sync_run_id),
-        "branch_id": "PKPLY",
+        "branch_id": result.branch_id,
         "outcome": result.status,
         "duration_seconds": round(result.duration_seconds, 3),
         "source_rows_scanned": result.source_rows,
@@ -101,42 +116,141 @@ def _oauth_token_present(settings: Settings) -> bool:
         return False
 
 
-def run_continuously(settings: Settings, *, stop_event: threading.Event | None = None, run_function=run_one_time) -> None:
-    """Run only when explicitly invoked; waits a fixed interval after each attempt."""
+def run_sync_cycle(
+    settings_list: tuple[Settings, ...],
+    *,
+    stop_event: threading.Event,
+    run_function=run_one_time,
+) -> bool:
+    """Synchronize configured branches sequentially."""
+
+    logging.info(json.dumps({
+        "event": "stylora.scheduler.cycle_started",
+        "branch_count": len(settings_list),
+    }))
+
+    successful = 0
+    failed = 0
+
+    for settings in settings_list:
+
+        if stop_event.is_set():
+            return False
+
+        try:
+            result = run_function(
+                settings,
+                interactive_auth=False,
+            )
+
+            log_result(result)
+            successful += 1
+
+        except Exception as exc:
+
+            category = str(exc)
+
+            if category not in {
+                "reauthorization_required",
+                "permission_or_scope_error",
+                "network_timeout",
+                "rate_limited",
+                "upstream_unavailable",
+                "sync_operation_failed",
+            }:
+                category = "sync_operation_failed"
+
+            failed += 1
+
+            logging.error(json.dumps({
+                "event": "stylora.scheduler.run_failed",
+                "branch_id": settings.branch_id,
+                "error_category": category,
+            }))
+
+            if category == "reauthorization_required":
+                logging.error(
+                    "Shared OAuth authorization requires repair."
+                )
+                return False
+
+    logging.info(json.dumps({
+        "event": "stylora.scheduler.cycle_completed",
+        "successful_branches": successful,
+        "failed_branches": failed,
+    }))
+
+    return not stop_event.is_set()
+
+
+def run_continuously(
+    settings: Settings,
+    *,
+    stop_event: threading.Event | None = None,
+    run_function=run_one_time,
+) -> None:
+    """Synchronize all configured branches continuously."""
+
+    settings_list = tuple(
+        Settings.for_branch(branch_id)
+        for branch_id in list_branch_ids()
+    )
+
     if not _oauth_token_present(settings):
-        raise RuntimeError("Interactive OAuth authorization is required. Run `stylora-sync preview` once; continuous mode will not open a browser.")
+        raise RuntimeError(
+            "Interactive OAuth authorization is required. "
+            "Run `stylora-sync preview` once."
+        )
+
     stop_event = stop_event or threading.Event()
     old_handlers = {}
 
     def request_stop(signum, frame):
         stop_event.set()
 
-    for sig in (signal.SIGINT, getattr(signal, "SIGTERM", signal.SIGINT)):
+    signals = [signal.SIGINT, signal.SIGTERM]
+
+    if hasattr(signal, "SIGBREAK"):
+        signals.append(signal.SIGBREAK)
+
+    for sig in signals:
         try:
             old_handlers[sig] = signal.getsignal(sig)
             signal.signal(sig, request_stop)
         except (ValueError, OSError):
             pass
-    logging.info(json.dumps({"event": "stylora.scheduler.started", "branch_id": "PKPLY", "interval_seconds": settings.sync_interval_seconds}))
+
+    logging.info(json.dumps({
+        "event": "stylora.scheduler.started",
+        "branches": [
+            item.branch_id for item in settings_list
+        ],
+        "interval_seconds": settings.sync_interval_seconds,
+    }))
+
     try:
         while not stop_event.is_set():
-            try:
-                result = run_function(settings, interactive_auth=False)
-                log_result(result)
-            except Exception as exc:
-                category = str(exc) if str(exc) in {
-                    "reauthorization_required", "permission_or_scope_error", "network_timeout",
-                    "rate_limited", "upstream_unavailable", "sync_operation_failed",
-                } else "sync_operation_failed"
-                logging.error(json.dumps({"event": "stylora.scheduler.run_failed", "branch_id": "PKPLY", "error_category": category}))
-                if category in {"reauthorization_required", "permission_or_scope_error"}:
-                    logging.error("Interactive repair is required; continuous scheduling stopped.")
-                    break
-            stop_event.wait(settings.sync_interval_seconds)
+
+            continue_running = run_sync_cycle(
+                settings_list,
+                stop_event=stop_event,
+                run_function=run_function,
+            )
+
+            if not continue_running:
+                break
+
+            stop_event.wait(
+                settings.sync_interval_seconds
+            )
+
     finally:
         for sig, handler in old_handlers.items():
             try:
                 signal.signal(sig, handler)
             except (ValueError, OSError):
                 pass
-        logging.info(json.dumps({"event": "stylora.scheduler.stopped", "branch_id": "PKPLY"}))
+
+        logging.info(json.dumps({
+            "event": "stylora.scheduler.stopped",
+        }))

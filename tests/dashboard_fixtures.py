@@ -5,6 +5,7 @@ from __future__ import annotations
 import uuid
 from datetime import date, datetime, timezone
 from decimal import Decimal
+from stylora_iq.analytics.filters import AnalyticsFilters
 
 from stylora_iq.analytics.periods import PeriodWindow
 from stylora_iq.analytics.schemas import (
@@ -366,9 +367,19 @@ class FakeDashboardService:
     get_payment_report = get_report
     get_staff_report = get_report
     get_trend_report = get_report
-
     def get_branch_comparison(self, filters) -> BranchComparisonAnalytics:
-        resp = synthetic_response(filters, available=self.available, empty=self.empty)
+        single_branch_filters = AnalyticsFilters(
+            branch_id=filters.branch_ids[0],
+            date_range=filters.date_range,
+            granularity=filters.granularity,
+        )
+
+        resp = synthetic_response(
+            single_branch_filters,
+            available=self.available,
+            empty=self.empty,
+        )
+
         branch_summary = BranchSummary(
             branch_id="PKPLY",
             currency_code="INR",
