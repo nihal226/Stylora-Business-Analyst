@@ -6,7 +6,13 @@ import streamlit as st
 from stylora_iq.ai_analyst.agent import BusinessAnalystAgent
 from stylora_iq.ai_analyst.config import AISettings
 from stylora_iq.ai_analyst.ollama_client import OllamaClient
-from stylora_iq.ai_analyst.tools import AnalyticsTools
+from stylora_iq.ai_analyst.tools import (
+    AnalyticsTools,
+    MultiBranchAnalyticsTools,
+)
+
+from dashboard.data_access import get_active_branches
+from dashboard.pages._context import get_page_context
 
 
 CHAT_KEY = "_ai_analyst_messages"
@@ -18,6 +24,14 @@ SUGGESTED_QUESTIONS = [
     "How can I improve customer retention?",
     "Which customer segments need attention?",
     "What are the major business trends?",
+    "How can I improve overall business performance?",
+]
+MULTI_BRANCH_QUESTIONS = [
+    "Compare the financial performance of all branches.",
+    "Which branch generates the highest revenue?",
+    "Which branch has the highest average bill value?",
+    "Which branches need more business attention?",
+    "Compare revenue growth across all branches.",
     "How can I improve overall business performance?",
 ]
 
@@ -93,8 +107,41 @@ def main() -> None:
         "Verify important figures using the analytics dashboard."
     )
 
+    reporting_scope = st.radio(
+        "Reporting Scope",
+        options=["All Branches", "Selected Branch"],
+        horizontal=True,
+        key="ai_reporting_scope",
+    )
+
+    is_multi_branch = reporting_scope == "All Branches"
+
+    if is_multi_branch:
+
+        try:
+            config, _ = get_page_context()
+
+            active_branches = get_active_branches(config)
+
+            branch_ids = tuple(
+                branch.branch_id
+                for branch in active_branches
+            )
+
+        except Exception:
+            st.error("Branch information could not be loaded.")
+            return
+
+        if not branch_ids:
+            st.warning("No active branches are available.")
+            return
+
+    else:
+        branch_ids = (filters.branch_id,)
+
     scope = (
-        filters.branch_id,
+        reporting_scope,
+        branch_ids,
         filters.start_date.isoformat(),
         filters.end_date.isoformat(),
         filters.granularity.value,
@@ -113,8 +160,12 @@ def main() -> None:
     cols = st.columns([1, 2, 1])
 
     cols[0].metric(
-        "Branch",
-        filters.branch_id,
+        "Reporting Scope",
+        (
+            f"All {len(branch_ids)} Branches"
+            if is_multi_branch
+            else filters.branch_id
+        ),
     )
 
     cols[1].metric(
@@ -126,8 +177,12 @@ def main() -> None:
     )
 
     cols[2].metric(
-        "Granularity",
-        filters.granularity.value.title(),
+        "Analysis Type",
+        (
+            "Comparison"
+            if is_multi_branch
+            else "Detailed"
+        ),
     )
 
     if st.button(
@@ -147,10 +202,13 @@ def main() -> None:
 
         question_cols = st.columns(2)
 
-        for index, question in enumerate(
-            SUGGESTED_QUESTIONS
-        ):
+        questions = (
+            MULTI_BRANCH_QUESTIONS
+            if is_multi_branch
+            else SUGGESTED_QUESTIONS
+        )
 
+        for index, question in enumerate(questions):
             with question_cols[index % 2]:
 
                 if st.button(
@@ -198,13 +256,23 @@ def main() -> None:
 
             settings = AISettings.from_environment()
 
+            if is_multi_branch:
+
+                analytics_tools = MultiBranchAnalyticsTools(
+                    branch_ids=branch_ids,
+                )
+
+            else:
+
+                analytics_tools = AnalyticsTools(
+                    branch_id=filters.branch_id,
+                )
+
             agent = BusinessAnalystAgent(
-    llm=OllamaClient(settings),
-    analytics_tools=AnalyticsTools(
-        branch_id=filters.branch_id
-    ),
-    settings=settings,
-)
+                llm=OllamaClient(settings),
+                analytics_tools=analytics_tools,
+                settings=settings,
+            )
 
             response = agent.ask(
                 question=question,

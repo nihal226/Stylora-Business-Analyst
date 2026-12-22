@@ -14,8 +14,10 @@ from stylora_iq.ai_analyst.llm import LLMClient, TokenUsage
 from stylora_iq.ai_analyst.prompts import build_system_prompt
 from stylora_iq.ai_analyst.tools import (
     AnalyticsTools,
+    MultiBranchAnalyticsTools,
     ToolExecutionError,
     get_tool_definitions,
+    get_multi_branch_tool_definitions,
 )
 
 
@@ -32,11 +34,11 @@ class AgentResponse:
 class BusinessAnalystAgent:
 
     def __init__(
-        self,
-        llm: LLMClient,
-        analytics_tools: AnalyticsTools,
-        settings: AISettings,
-    ):
+    self,
+    llm: LLMClient,
+    analytics_tools: AnalyticsTools | MultiBranchAnalyticsTools,
+    settings: AISettings,
+):
         self.llm = llm
         self.analytics_tools = analytics_tools
         self.settings = settings
@@ -61,12 +63,29 @@ class BusinessAnalystAgent:
             ZoneInfo("Asia/Kolkata")
         ).date()
 
-        system_prompt = build_system_prompt(
-            branch_id=self.analytics_tools.branch_id,
-            today=today,
-            start_date=start_date,
-            end_date=end_date,
+        is_multi_branch = isinstance(
+            self.analytics_tools,
+            MultiBranchAnalyticsTools,
         )
+
+        if is_multi_branch:
+
+            system_prompt = build_system_prompt(
+                branch_id="",
+                today=today,
+                start_date=start_date,
+                end_date=end_date,
+                branch_ids=self.analytics_tools.branch_ids,
+            )
+
+        else:
+
+            system_prompt = build_system_prompt(
+                branch_id=self.analytics_tools.branch_id,
+                today=today,
+                start_date=start_date,
+                end_date=end_date,
+            )
 
         messages = [
             {
@@ -96,7 +115,11 @@ class BusinessAnalystAgent:
             "content": question,
         })
 
-        definitions = get_tool_definitions()
+        definitions = (
+    get_multi_branch_tool_definitions()
+    if is_multi_branch
+    else get_tool_definitions()
+)
 
         input_tokens = 0
         output_tokens = 0
