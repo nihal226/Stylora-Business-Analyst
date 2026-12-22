@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import pandas as pd
 import streamlit as st
-
+from decimal import Decimal
+from datetime import timedelta
+import plotly.express as px
 from dashboard.components.charts import bar_chart, donut_chart, line_area_chart
 from dashboard.components.filters import ActiveFilters
 from dashboard.components.kpi import metric_help, render_kpi_row
@@ -16,13 +18,352 @@ from dashboard.components.states import (
 )
 from dashboard.components.tables import render_table
 from dashboard.config import DashboardConfig
-from dashboard.data_access import load_data_quality, load_overview
+from dashboard.data_access import (
+    get_active_branches,
+    load_branch_comparison,
+    load_data_quality,
+    load_overview,
+    load_revenue,
+)
 from dashboard.formatting import format_inr, format_int, format_percent
 from stylora_iq.analytics.errors import AnalyticsError
 
 
+def render_consolidated_trends(
+    config: DashboardConfig,
+    filters: ActiveFilters,
+    branch_ids: tuple[str, ...],
+    expected_revenue: Decimal,
+    expected_bills: int,
+) -> None:
+
+    combined = {}
+    unavailable_branches = []
+
+    try:
+        with st.spinner("Loading consolidated trends..."):
+
+            for branch_id in branch_ids:
+
+                report = load_revenue(
+                    config,
+                    branch_id,
+                    filters.start_date,
+                    filters.end_date,
+                    filters.granularity,
+                )
+
+                if not report.freshness.available:
+                    unavailable_branches.append(branch_id)
+                    continue
+
+                for bucket in report.buckets:
+
+                    key = (
+                        bucket.period.start_date,
+                        bucket.period.end_date_exclusive,
+                    )
+
+                    if key not in combined:
+                        combined[key] = {
+                            "revenue": Decimal("0.00"),
+                            "bills": 0,
+                        }
+
+                    combined[key]["revenue"] += (
+                        bucket.totals.recorded_revenue
+                    )
+
+                    combined[key]["bills"] += (
+                        bucket.totals.bill_count
+                    )
+
+    except Exception as exc:
+        render_error_state(exc)
+        return
+
+    if unavailable_branches:
+        st.warning(
+            "Trend data unavailable for: "
+            + ", ".join(unavailable_branches)
+        )
+
+    if not combined:
+        st.info("No consolidated trend data available.")
+        return
+
+    total_revenue = sum(
+        (row["revenue"] for row in combined.values()),
+        Decimal("0.00"),
+    )
+
+    total_bills = sum(
+        row["bills"] for row in combined.values()
+    )
+
+    if (
+        total_revenue != expected_revenue
+        or total_bills != expected_bills
+    ):
+        st.warning(
+            "Trend totals do not match the overview KPIs. "
+            "Refresh the dashboard and try again."
+        )
+        return
+
+    rows = []
+
+    for (start, end), values in sorted(combined.items()):
+
+        rows.append({
+            "Period Start": start,
+            "Period End": end - timedelta(days=1),
+            "Revenue (Lakhs)": float(
+                values["revenue"] / Decimal("100000")
+            ),
+            "Formatted Revenue": format_inr(
+                values["revenue"]
+            ),
+            "Bills": values["bills"],
+        })
+
+    trend_df = pd.DataFrame(rows)
+
+    st.divider()
+    st.subheader("Consolidated Business Trends")
+
+    granularity = filters.granularity.value.title()
+
+    st.caption(
+        f"{granularity} trends across available branches."
+    )
+
+    revenue_fig = px.line(
+        trend_df,
+        x="Period Start",
+        y="Revenue (Lakhs)",
+        markers=True,
+        title=f"{granularity} Revenue Trend",
+        custom_data=["Formatted Revenue", "Period End"],
+    )
+
+    revenue_fig.update_yaxes(
+        title_text="Revenue (₹ Lakhs)",
+        ticksuffix="L",
+    )
+
+    revenue_fig.update_traces(
+        line_color="#0F766E",
+        hovertemplate=(
+            "From: %{x|%d %b %Y}<br>"
+            "To: %{customdata[1]}<br>"
+            "Revenue: %{customdata[0]}"
+            "<extra></extra>"
+        ),
+    )
+
+    st.plotly_chart(revenue_fig, width="stretch")
+
+    bills_fig = px.line(
+        trend_df,
+        x="Period Start",
+        y="Bills",
+        markers=True,
+        title=f"{granularity} Bill Count Trend",
+    )
+
+    bills_fig.update_traces(
+        line_color="#0284C7",
+    )
+
+    bills_fig.update_yaxes(
+        title_text="Number of Bills",
+        tickformat=",d",
+    )
+
+    st.plotly_chart(bills_fig, width="stretch")
+
+def render_consolidated_overview(
+    config: DashboardConfig,
+    filters: ActiveFilters,
+) -> None:
+
+    try:
+        with st.spinner("Loading consolidated overview..."):
+            branches = get_active_branches(config)
+
+            if not branches:
+                st.info("No active branches available.")
+                return
+
+            branch_ids = tuple(
+                branch.branch_id for branch in branches
+            )
+
+            report = load_branch_comparison(
+                config,
+                branch_ids,
+                filters.start_date,
+                filters.end_date,
+                filters.granularity,
+            )
+
+    except Exception as exc:
+        render_error_state(exc)
+        return
+
+    totals = report.consolidated
+
+    if totals.available_branch_count == 0:
+        st.warning("No synchronized branch data available.")
+        return
+
+    render_kpi_row([
+        {
+            "label": "Total Recorded Revenue",
+            "value": format_inr(totals.recorded_revenue),
+        },
+        {
+            "label": "Total Bills",
+            "value": format_int(totals.bill_count),
+        },
+        {
+            "label": "Average Bill Value",
+            "value": format_inr(totals.average_bill_value),
+        },
+        {
+            "label": "Available Branches",
+            "value": (
+                f"{totals.available_branch_count}/"
+                f"{totals.selected_branch_count}"
+            ),
+        },
+    ])
+
+    if (
+        totals.available_branch_count
+        < totals.selected_branch_count
+    ):
+        st.warning(
+            "Consolidated totals exclude branches "
+            "without synchronized data."
+        )
+
+    st.caption(
+        "Revenue represents recorded bill amounts, not profit. "
+        "Customer counts remain branch-specific."
+    )
+
+    st.divider()
+    st.subheader("Branch Performance")
+
+    branch_df = pd.DataFrame([
+        {
+            "Branch": row.branch_id,
+            "Revenue": float(row.recorded_revenue),
+            "Bills": row.bill_count,
+            "Contribution (%)": float(row.contribution_percent),
+            "Formatted Revenue": format_inr(row.recorded_revenue),
+        }
+        for row in totals.contributions
+    ])
+
+    if branch_df.empty:
+        st.info("No branch performance data available.")
+        return
+
+    branch_df = branch_df.sort_values(
+        "Revenue",
+        ascending=False,
+    )
+
+    branch_df["Revenue (Lakhs)"] = (
+        branch_df["Revenue"] / 100000
+    )
+
+    c1, c2 = st.columns(2)
+
+    with c1:
+        fig = px.bar(
+            branch_df,
+            x="Branch",
+            y="Revenue (Lakhs)",
+            color="Branch",
+            title="Revenue by Branch",
+            custom_data=["Formatted Revenue"],
+        )
+
+        fig.update_yaxes(
+            title_text="Revenue (₹ Lakhs)",
+            ticksuffix="L",
+        )
+
+        fig.update_traces(
+            hovertemplate=(
+                "%{x}<br>"
+                "Revenue: %{customdata[0]}"
+                "<extra></extra>"
+            )
+        )
+
+        fig.update_layout(showlegend=False)
+
+        st.plotly_chart(fig, width="stretch")
+
+    with c2:
+        if branch_df["Revenue"].sum() > 0:
+            fig = px.pie(
+                branch_df,
+                names="Branch",
+                values="Revenue",
+                title="Revenue Contribution",
+                hole=0.45,
+                custom_data=["Formatted Revenue"],
+            )
+
+            fig.update_traces(
+                textposition="inside",
+                textinfo="percent+label",
+                hovertemplate=(
+                    "%{label}<br>"
+                    "Revenue: %{customdata[0]}<br>"
+                    "Contribution: %{percent}"
+                    "<extra></extra>"
+                ),
+            )
+
+
+            st.plotly_chart(fig, width="stretch")
+        else:
+            st.info("No revenue contribution to display.")
+
+    render_consolidated_trends(
+        config=config,
+        filters=filters,
+        branch_ids=branch_ids,
+        expected_revenue=totals.recorded_revenue,
+        expected_bills=totals.bill_count,
+    )
+
+
+
 def render_page(config: DashboardConfig, filters: ActiveFilters) -> None:
     st.title("Executive Overview")
+    reporting_scope = st.radio(
+    "Reporting Scope",
+    options=["All Branches", "Selected Branch"],
+    horizontal=True,
+    key="overview_reporting_scope",
+)
+
+    if reporting_scope == "All Branches":
+        st.caption(
+            f"Reporting period: {filters.start_date} "
+            f"to {filters.end_date}"
+        )
+
+        render_consolidated_overview(config, filters)
+        return
     st.caption(
         f"Scope: **{filters.branch_id}** | Period: **{filters.start_date.isoformat()}** to **{filters.end_date.isoformat()}** "
         "| All monetary figures represent recorded bill amounts (not profit or expenses)."
@@ -186,27 +527,70 @@ def render_page(config: DashboardConfig, filters: ActiveFilters) -> None:
         else:
             render_empty_state("Payment Breakdown", "No payment distribution rows available.")
 
+
     sec_col, cust_col = st.columns(2)
+
     with sec_col:
-        if revenue and revenue.section_breakdown:
+
+        if (
+            filters.branch_id == "PKPLY"
+            and revenue
+            and revenue.section_breakdown
+        ):
             sec_df = pd.DataFrame([
                 {
                     "Section": row.category,
-                    "Recorded Revenue (INR)": float(row.recorded_revenue),
+                    "Recorded Revenue (Lakhs)": (
+                        float(row.recorded_revenue) / 100000
+                    ),
                     "Bills": row.bill_count,
                 }
                 for row in revenue.section_breakdown
             ])
-            st.plotly_chart(
-                bar_chart(
-                    sec_df,
-                    x="Section",
-                    y="Recorded Revenue (INR)",
-                    title="Salon-Section Recorded Revenue Breakdown",
-                    y_title="INR",
-                ),
-                width="stretch",
+
+            fig = bar_chart(
+                sec_df,
+                x="Section",
+                y="Recorded Revenue (Lakhs)",
+                title="Salon-Section Recorded Revenue Breakdown",
+                y_title="Revenue (₹ Lakhs)",
             )
+
+            fig.update_yaxes(ticksuffix="L")
+
+            st.plotly_chart(fig, width="stretch")
+
+        elif monthly_points:
+
+            bills_df = pd.DataFrame([
+                {
+                    "Month": pt.period_start.strftime("%Y-%m"),
+                    "Bill Count": pt.bill_count,
+                }
+                for pt in monthly_points
+            ])
+
+            fig = line_area_chart(
+                bills_df,
+                x="Month",
+                y="Bill Count",
+                title="Monthly Bill Count Trend",
+                y_title="Number of Bills",
+                area=False,
+            )
+
+            fig.update_traces(
+                line_color="#0284C7",
+                mode="lines+markers",
+            )
+
+            fig.update_yaxes(tickformat=",d")
+
+            st.plotly_chart(fig, width="stretch")
+
+        else:
+            st.info("No monthly bill count data available.")
+
     with cust_col:
         split_df = pd.DataFrame([
             {"Segment": "Repeat Customers (2+ bills)", "Customers": repeat_count},

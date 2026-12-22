@@ -201,7 +201,7 @@ def render_page(config: DashboardConfig, filters: ActiveFilters) -> None:
             key="revenue_buckets_table",
         )
 
-    st.subheader("Dimension Breakdowns (Reconciled to Total Revenue)")
+    st.subheader("Revenue Breakdown & Spending Trends")
     pay_col, sec_col = st.columns(2)
     with pay_col:
         if revenue.payment_breakdown:
@@ -223,25 +223,85 @@ def render_page(config: DashboardConfig, filters: ActiveFilters) -> None:
         else:
             render_empty_state("Payment Breakdown", "No payment rows available.")
 
+
     with sec_col:
-        if revenue.section_breakdown:
+
+        if (
+            filters.branch_id == "PKPLY"
+            and revenue.section_breakdown
+        ):
             sec_df = pd.DataFrame([
                 {
                     "Salon Section": row.category,
                     "Bills": row.bill_count,
-                    "Recorded Revenue": format_inr(row.recorded_revenue),
-                    "Revenue (INR)": float(row.recorded_revenue),
-                    "Average Bill": format_inr(row.average_bill_value),
+                    "Recorded Revenue": format_inr(
+                        row.recorded_revenue
+                    ),
+                    "Revenue (Lakhs)": (
+                        float(row.recorded_revenue) / 100000
+                    ),
+                    "Average Bill": format_inr(
+                        row.average_bill_value
+                    ),
                 }
                 for row in revenue.section_breakdown
             ])
-            st.plotly_chart(
-                bar_chart(sec_df, x="Salon Section", y="Revenue (INR)", title="Revenue by Salon Section", y_title="INR"),
-                width="stretch",
+
+            fig = bar_chart(
+                sec_df,
+                x="Salon Section",
+                y="Revenue (Lakhs)",
+                title="Revenue by Salon Section",
+                y_title="Revenue (₹ Lakhs)",
             )
-            render_table(sec_df.drop(columns=["Revenue (INR)"]), key="revenue_section_table")
+
+            fig.update_yaxes(ticksuffix="L")
+
+            st.plotly_chart(fig, width="stretch")
+
+            render_table(
+                sec_df.drop(columns=["Revenue (Lakhs)"]),
+                key="revenue_section_table",
+            )
+
+        elif report.buckets:
+
+            avg_df = pd.DataFrame([
+                {
+                    "Period": bucket.period.start_date.isoformat(),
+                    "Average Bill Value": (
+                        float(bucket.totals.average_bill_value)
+                        if bucket.totals.average_bill_value is not None
+                        else None
+                    ),
+                }
+                for bucket in report.buckets
+            ])
+
+            fig = line_area_chart(
+                avg_df,
+                x="Period",
+                y="Average Bill Value",
+                title="Average Bill Value by Period",
+                y_title="Average Bill Value (₹)",
+                area=False,
+            )
+
+            fig.update_traces(
+                line_color="#0284C7",
+                mode="lines+markers",
+                connectgaps=False,
+            )
+
+            fig.update_yaxes(
+                tickprefix="₹",
+                tickformat=",.0f",
+            )
+
+            st.plotly_chart(fig, width="stretch")
+
         else:
-            render_empty_state("Salon Section Breakdown", "No section rows available.")
+            st.info("No breakdown data available.")
 
 
 def page() -> None:

@@ -13,11 +13,13 @@ from dashboard.components.states import (
     render_error_state,
     render_freshness_banner,
 )
+from zoneinfo import ZoneInfo
 from dashboard.config import DashboardConfig
 from dashboard.data_access import (
     load_sync_status,
     get_branch_freshness,
     clear_analytics_cache,
+    get_active_branches,
 )
 from dashboard.formatting import format_int
 
@@ -26,13 +28,7 @@ def trigger_manual_sync(branch_id: str) -> None:
     """Run synchronization using the existing backend."""
 
     try:
-        settings = Settings.from_environment()
-
-        if settings.branch_id != branch_id:
-            st.warning(
-                "Synchronization is not configured for this branch."
-            )
-            return
+        settings = Settings.for_branch(branch_id)
 
         with st.spinner(
             "Synchronizing Google Sheets with PostgreSQL..."
@@ -68,6 +64,123 @@ def trigger_manual_sync(branch_id: str) -> None:
             "and synchronization status."
         )
 
+def render_all_branch_sync_status(
+    config: DashboardConfig,
+) -> None:
+
+    st.subheader("Branch Synchronization Overview")
+
+    rows = []
+
+    try:
+        with st.spinner("Loading all branch statuses..."):
+
+            branches = get_active_branches(config)
+
+            for branch in branches:
+
+                try:
+                    status = load_sync_status(
+                        config,
+                        branch.branch_id,
+                    )
+
+                    applied_at = status.applied_finished_at
+
+                    last_sync = (
+                        applied_at.astimezone(
+                            ZoneInfo("Asia/Kolkata")
+                        ).strftime("%d %b %Y, %I:%M %p")
+                        if applied_at is not None
+                        else "Unavailable"
+                    )
+
+                    rows.append({
+                        "Branch": branch.branch_id,
+                        "Last Attempt": (
+                            status.attempt_status
+                            or "Unavailable"
+                        ),
+                        "Applied Status": (
+                            status.applied_status
+                            or "Unavailable"
+                        ),
+                        "Last Applied Sync (IST)": last_sync,
+                        "Rejected Rows": (
+                            status.rows_rejected
+                            if status.last_attempt_id
+                            else None
+                        ),
+                        "Quarantined Rows": (
+                            status.rows_quarantined
+                            if status.last_attempt_id
+                            else None
+                        ),
+                        "Pending Reviews": status.pending_candidates,
+                        "Error": status.error_code or "—",
+                    })
+
+                except Exception:
+                    rows.append({
+                        "Branch": branch.branch_id,
+                        "Last Attempt": "Unavailable",
+                        "Applied Status": "Unavailable",
+                        "Error": "Status retrieval failed",
+                    })
+
+    except Exception as exc:
+        render_error_state(exc)
+        return
+
+    if not rows:
+        st.info("No active branches available.")
+        return
+
+    df = pd.DataFrame(rows)
+
+    synchronized = df["Applied Status"].isin(
+        ["succeeded", "no_change"]
+    ).sum()
+
+    c1, c2, c3 = st.columns(3)
+
+    c1.metric("Total Branches", len(rows))
+
+    c2.metric(
+        "Branches with Applied Data",
+        int(synchronized),
+    )
+
+    c3.metric(
+        "Without Confirmed Applied Data",
+        len(rows) - int(synchronized),
+    )
+
+    st.dataframe(
+        df,
+        hide_index=True,
+        width="stretch",
+    )
+
+    st.caption(
+        "Rejected and quarantined rows refer to the "
+        "latest synchronization attempt. "
+        "An applied snapshot may still be available "
+        "even if the latest attempt failed."
+    )
+
+    if st.button(
+        "Refresh All Branch Statuses",
+        width="stretch",
+    ):
+        clear_analytics_cache()
+        st.rerun()
+
+    st.info(
+        "To manually synchronize an individual branch, "
+        "switch to Selected Branch and use Sync Now."
+    )
+
 def render_page(
     config: DashboardConfig,
     filters: ActiveFilters,
@@ -81,6 +194,16 @@ def render_page(
 
     if message:
         st.success(message)
+        scope = st.radio(
+        "Reporting Scope",
+        options=["All Branches", "Selected Branch"],
+        horizontal=True,
+        key="sync_reporting_scope",
+    )
+
+    if scope == "All Branches":
+        render_all_branch_sync_status(config)
+        return
 
     st.caption(
         f"Branch: {filters.branch_id} | "

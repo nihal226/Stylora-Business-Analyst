@@ -54,8 +54,7 @@ def render_sidebar_filters(
         st.session_state["end_date"] = default_end
     if "granularity_label" not in st.session_state:
         st.session_state["granularity_label"] = "Monthly"
-    if "selected_branches" not in st.session_state:
-        st.session_state["selected_branches"] = list(branch_ids)
+
 
     with st.sidebar:
         st.markdown("### Reporting Scope")
@@ -63,7 +62,8 @@ def render_sidebar_filters(
             "Branch",
             options=branch_ids,
             key="branch_id",
-            help="Pilot branch scope. All metrics remain strictly isolated by branch.",
+            help="Select a branch for detailed business analytics.",
+
         )
 
         preset = st.selectbox(
@@ -121,15 +121,7 @@ def render_sidebar_filters(
         granularity = GRANULARITY_OPTIONS[granularity_label]
 
         if len(branch_ids) > 1:
-            selected_branches_list = st.multiselect(
-                "Comparison Branches",
-                options=list(branch_ids),
-                default=[b for b in st.session_state["selected_branches"] if b in branch_ids] or list(branch_ids),
-                key="selected_branches",
-            )
-            selected_branches = tuple(selected_branches_list) if selected_branches_list else (branch_id,)
-        else:
-            selected_branches = (branch_id,)
+                selected_branches = (branch_id,)
 
         if st.button("Refresh Cached Data", width="stretch"):
             clear_analytics_cache()
@@ -137,14 +129,15 @@ def render_sidebar_filters(
 
         st.divider()
         st.caption(
-            "Read-only pilot analytics (`2026-01-01+`, `Asia/Kolkata`). "
-            "Continuous sync is disabled."
-        )
+    "Read-only business analytics (2026-01-01+, Asia/Kolkata). "
+    "Automatic synchronization runs every 20 hours "
+    "when the application scheduler is active."
+)
 
     active_branch = branch_map.get(branch_id)
     return ActiveFilters(
         branch_id=branch_id,
-        selected_branches=selected_branches,
+        selected_branches=(branch_id,),
         start_date=st.session_state["start_date"],
         end_date=st.session_state["end_date"],
         granularity=granularity,
